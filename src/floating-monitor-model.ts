@@ -1,5 +1,5 @@
 // [INPUT]: Native monitor_live_telemetry payload, active-account quota windows, and account-scoped shared-ledger token counters.
-// [OUTPUT]: Pure token composition/formatting, window time-pace calculation & badge formatting, truthful quota labels, HUD opacity persistence, adaptive local polling cadence, and cross-window BroadcastChannel helpers.
+// [OUTPUT]: Pure token composition/formatting, window time-pace calculation & positive buffer badge formatting, truthful quota labels, HUD opacity persistence, adaptive local polling cadence, and singleton cross-window BroadcastChannel helpers.
 // [POS]: Pure model layer for the toggleable Floating Monitor HUD and main-window live telemetry strip; zero network I/O.
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -108,9 +108,10 @@ export function formatWindowPaceBadge(
       : `超前 +${pace.paceDeltaPct}%`
   }
   if (pace.paceDeltaPct < 0) {
+    const bufferPct = Math.abs(pace.paceDeltaPct)
     return language === 'en'
-      ? `${pace.paceDeltaPct}% vs time`
-      : `余量 ${pace.paceDeltaPct}%`
+      ? `${bufferPct}% buffer`
+      : `余量 ${bufferPct}%`
   }
   return language === 'en' ? 'On pace' : '匀速'
 }
@@ -159,6 +160,7 @@ export interface MonitorCurrentAccount {
   quota_7d_observed_at_ms?: number
   quota_5h_used?: number
   quota_5h_reset_at?: number
+  quota_no_5h_limit?: boolean
   quota_7d_used?: number
   quota_7d_reset_at?: number
 }
@@ -204,6 +206,8 @@ export interface MonitorRelayStandbyHint {
 
 export type MonitorBusMessage =
   | { type: 'telemetry-updated'; revision?: string }
+  | { type: 'quota-ledger-updated'; revision?: string }
+  | { type: 'identity-switched' }
   | { type: 'appearance-updated' }
   | { type: 'privacy-updated'; hideAccount: boolean }
   | { type: 'language-updated'; language: Locale }
@@ -354,48 +358,6 @@ export function formatVelocityLabel(tokensPerMin: number | undefined | null): st
   return `${formatCompactCount(tokensPerMin)} tok/m`
 }
 
-export function formatExhaustionEta(
-  etaMins: number | undefined | null,
-  language: Locale = 'zh',
-): string | null {
-  if (typeof etaMins !== 'number' || !Number.isFinite(etaMins) || etaMins <= 0) {
-    return null
-  }
-  const totalMins = Math.max(1, Math.round(etaMins))
-  if (totalMins < 60) {
-    return language === 'en' ? `~${totalMins}m to limit` : `约 ${totalMins}m 触顶`
-  }
-  const hours = Math.floor(totalMins / 60)
-  const mins = totalMins % 60
-  if (mins === 0) {
-    return language === 'en' ? `~${hours}h to limit` : `约 ${hours}h 触顶`
-  }
-  return language === 'en'
-    ? `~${hours}h ${mins}m to limit`
-    : `约 ${hours}h ${mins}m 触顶`
-}
-
-export function formatCompactExhaustionEta(
-  etaMins: number | undefined | null,
-): string | null {
-  if (typeof etaMins !== 'number' || !Number.isFinite(etaMins) || etaMins <= 0) {
-    return null
-  }
-  const totalMins = Math.max(1, Math.round(etaMins))
-  if (totalMins < 60) {
-    return `~${totalMins}m`
-  }
-  const hours = Math.floor(totalMins / 60)
-  const mins = totalMins % 60
-  return mins === 0 ? `~${hours}h` : `~${hours}h${mins}m`
-}
-
-export interface MonitorContextMeter {
-  usedPct: number | null
-  fillWidthPct: number
-  tone: MonitorBarTone
-}
-
 export function computeMonitorWindowBar(usedPct: number | undefined | null): MonitorWindowBar {
   if (typeof usedPct !== 'number' || !Number.isFinite(usedPct)) {
     return {
@@ -436,24 +398,6 @@ export function computeMonitorBarFillPct(
   return Math.max(4, Math.min(96, bar.used))
 }
 
-export function computeContextMeter(contextUsedPct: number | undefined | null): MonitorContextMeter {
-  if (typeof contextUsedPct !== 'number' || !Number.isFinite(contextUsedPct)) {
-    return {
-      usedPct: null,
-      fillWidthPct: 0,
-      tone: 'unknown',
-    }
-  }
-  const usedPct = Math.max(0, Math.min(100, Math.round(contextUsedPct)))
-  const tone: MonitorBarTone =
-    usedPct >= 90 ? 'danger' : usedPct >= 70 ? 'warn' : 'ok'
-  return {
-    usedPct,
-    fillWidthPct: usedPct === 0 ? 0 : Math.max(8, usedPct),
-    tone,
-  }
-}
-
 export function formatWindowResetLabel(
   countdown: string | undefined | null,
   inferred: boolean,
@@ -471,13 +415,16 @@ export function formatWindowResetLabel(
   return '—'
 }
 
+let sharedMonitorBusChannel: BroadcastChannel | null = null
+
 export function postMonitorBusMessage(message: MonitorBusMessage): void {
   if (typeof BroadcastChannel === 'undefined') return
   try {
-    const channel = new BroadcastChannel(MONITOR_BUS_CHANNEL)
-    channel.postMessage(message)
-    channel.close()
+    if (!sharedMonitorBusChannel) {
+      sharedMonitorBusChannel = new BroadcastChannel(MONITOR_BUS_CHANNEL)
+    }
+    sharedMonitorBusChannel.postMessage(message)
   } catch {
-    // Ignore environments without BroadcastChannel support
+    sharedMonitorBusChannel = null
   }
 }

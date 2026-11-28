@@ -214,6 +214,134 @@ test('subscription metadata preserves independent clocks and marks expired manua
   expect(expired.manualResets?.usable).toBe(false);
 });
 
+test('manual resets older than the 24h freshness cap need re-sync instead of disappearing', () => {
+  const nowMs = 2_000_000_000_000;
+  const nowSec = nowMs / 1000;
+  const observed = nowMs - 25 * 3600 * 1000;
+  // Legacy entry: valid_until equals the observation + 24h cap; real grant end unknown.
+  const capped = formatSubscriptionAndResets({
+    manual_resets_remaining: 2,
+    manual_resets_observed_at_ms: observed,
+    manual_resets_valid_until: Math.floor(observed / 1000) + 24 * 3600,
+  }, 'zh', key => key, nowMs).manualResets!;
+  expect(capped.stale).toBe(true);
+  expect(capped.usable).toBe(false);
+  expect(capped.ended).toBe(false);
+  expect(capped.needsResync).toBe(true);
+  expect(capped.realExpiresAt).toBeNull();
+  expect(capped.urgency).toBe('normal');
+
+  // New entry with an uncapped grant end still in the future: re-sync, not ended.
+  const withGrant = formatSubscriptionAndResets({
+    manual_resets_remaining: 2,
+    manual_resets_observed_at_ms: observed,
+    manual_resets_valid_until: Math.floor(observed / 1000) + 24 * 3600,
+    manual_resets_grant_ends_at: nowSec + 10 * 86400,
+  }, 'zh', key => key, nowMs).manualResets!;
+  expect(withGrant.needsResync).toBe(true);
+  expect(withGrant.ended).toBe(false);
+  expect(withGrant.realExpiresAt).toBe(nowSec + 10 * 86400);
+
+  // Grant end already passed on the local clock: keep the positive count and ask for re-sync instead of hiding.
+  const elapsed = formatSubscriptionAndResets({
+    manual_resets_remaining: 2,
+    manual_resets_observed_at_ms: observed,
+    manual_resets_valid_until: Math.floor(observed / 1000) + 24 * 3600,
+    manual_resets_grant_ends_at: nowSec - 60,
+  }, 'zh', key => key, nowMs).manualResets!;
+  expect(elapsed.remaining).toBe(2);
+  expect(elapsed.stale).toBe(true);
+  expect(elapsed.usable).toBe(false);
+  expect(elapsed.ended).toBe(false);
+  expect(elapsed.needsResync).toBe(true);
+  expect(elapsed.urgency).toBe('normal');
+  expect(elapsed.expiresInSec).toBeNull();
+
+  // A legacy sub-24h valid_until once passed also retains the synced positive balance and requests re-sync.
+  const legacyElapsed = formatSubscriptionAndResets({
+    manual_resets_remaining: 1,
+    manual_resets_observed_at_ms: nowMs - 3 * 3600 * 1000,
+    manual_resets_valid_until: nowSec - 60,
+  }, 'zh', key => key, nowMs).manualResets!;
+  expect(legacyElapsed.remaining).toBe(1);
+  expect(legacyElapsed.stale).toBe(true);
+  expect(legacyElapsed.usable).toBe(false);
+  expect(legacyElapsed.ended).toBe(false);
+  expect(legacyElapsed.needsResync).toBe(true);
+  expect(legacyElapsed.urgency).toBe('normal');
+  expect(legacyElapsed.expiresInSec).toBeNull();
+
+  // Multi-grant slices pick the earliest future expiry while fresh, and keep the full balance if stale.
+  const multiFresh = formatSubscriptionAndResets({
+    manual_resets_remaining: 4,
+    manual_resets_observed_at_ms: nowMs - 60_000,
+    manual_resets_valid_until: nowSec + 1800,
+    manual_resets_grant_ends_at: nowSec + 20 * 86400,
+    manual_resets_grants: [
+      { resets_left: 1, ends_at: nowSec + 1800 },
+      { resets_left: 3, ends_at: nowSec + 20 * 86400 },
+    ],
+  }, 'zh', key => key, nowMs).manualResets!;
+  expect(multiFresh.remaining).toBe(4);
+  expect(multiFresh.usable).toBe(true);
+  expect(multiFresh.ended).toBe(false);
+  expect(multiFresh.realExpiresAt).toBe(nowSec + 1800);
+  expect(multiFresh.expiresInSec).toBe(1800);
+  expect(multiFresh.urgency).toBe('critical');
+
+  const multiStaleAfterFirstGrant = formatSubscriptionAndResets({
+    manual_resets_remaining: 4,
+    manual_resets_observed_at_ms: nowMs - 3600_000,
+    manual_resets_valid_until: nowSec - 60,
+    manual_resets_grant_ends_at: nowSec + 20 * 86400,
+    manual_resets_grants: [
+      { resets_left: 1, ends_at: nowSec - 60 },
+      { resets_left: 3, ends_at: nowSec + 20 * 86400 },
+    ],
+  }, 'zh', key => key, nowMs).manualResets!;
+  expect(multiStaleAfterFirstGrant.remaining).toBe(4);
+  expect(multiStaleAfterFirstGrant.ended).toBe(false);
+  expect(multiStaleAfterFirstGrant.usable).toBe(false);
+  expect(multiStaleAfterFirstGrant.needsResync).toBe(true);
+  expect(multiStaleAfterFirstGrant.urgency).toBe('normal');
+  expect(multiStaleAfterFirstGrant.expiresInSec).toBeNull();
+  expect(multiStaleAfterFirstGrant.realExpiresAt).toBe(nowSec + 20 * 86400);
+
+  // Unbounded positive grants (ends_at: null) remain usable without a finite expiry or urgency warning.
+  const unboundedFresh = formatSubscriptionAndResets({
+    manual_resets_remaining: 2,
+    manual_resets_observed_at_ms: nowMs - 60_000,
+    manual_resets_valid_until: Math.floor((nowMs - 60_000) / 1000) + 24 * 3600,
+    manual_resets_grants: [{ resets_left: 2, ends_at: null }],
+  }, 'zh', key => key, nowMs).manualResets!;
+  expect(unboundedFresh.remaining).toBe(2);
+  expect(unboundedFresh.usable).toBe(true);
+  expect(unboundedFresh.ended).toBe(false);
+  expect(unboundedFresh.realExpiresAt).toBeNull();
+  expect(unboundedFresh.expiresInSec).toBeNull();
+  expect(unboundedFresh.urgency).toBe('normal');
+
+  // Fresh sync with a far grant end: no false "expiring soon" from the 24h freshness cap.
+  const fresh = formatSubscriptionAndResets({
+    manual_resets_remaining: 3,
+    manual_resets_observed_at_ms: nowMs - 60_000,
+    manual_resets_valid_until: Math.floor((nowMs - 60_000) / 1000) + 24 * 3600,
+    manual_resets_grant_ends_at: nowSec + 20 * 86400,
+  }, 'zh', key => key, nowMs).manualResets!;
+  expect(fresh.usable).toBe(true);
+  expect(fresh.urgency).toBe('normal');
+  expect(fresh.expiresInSec).toBe(20 * 86400);
+
+  // A stale zero balance never "ends"; it only needs re-verification.
+  const staleZero = formatSubscriptionAndResets({
+    manual_resets_remaining: 0,
+    manual_resets_observed_at_ms: observed,
+    manual_resets_valid_until: Math.floor(observed / 1000) + 6 * 3600,
+  }, 'zh', key => key, nowMs).manualResets!;
+  expect(staleZero.ended).toBe(false);
+  expect(staleZero.needsResync).toBe(true);
+});
+
 test('ForegroundQuotaScheduler pauses when background and respects generation invalidation', async () => {
   let simulatedTime = 10_000;
   let isForeground = true;
@@ -913,6 +1041,75 @@ test('buildStaleOrUnknownBatchTargets filters out fresh known accounts and keeps
     'rec_inferred',
     'rec_stale',
   ]);
+});
+
+test('formatBatchProgress omits zero-count clauses and formatSubscriptionAndResets classifies expiry urgency', () => {
+  const catalog: Record<string, string> = {
+    'quotaOnline.batchComplete': 'Query complete {completed}/{total}: {clauses}',
+    'quotaOnline.batchClauseSep': ', ',
+    'quotaOnline.batchClause.success': 'updated {count}',
+    'quotaOnline.batchClause.cached': 'recent observations kept {count}',
+    'quotaOnline.batchClause.cooldown': 'waiting to retry {count}',
+    'quotaOnline.batchClause.auth': 'reconnect needed {count}',
+    'quotaOnline.batchClause.failed': 'other errors {count}',
+    'quotaOnline.batchClause.remaining': 'not run {count}',
+    'identityCard.manualResetsRemaining': 'Manual resets remaining',
+  };
+  const realT = (key: string, slots?: Record<string, string | number>) => {
+    let tpl = catalog[key] ?? key;
+    if (slots) {
+      for (const [k, v] of Object.entries(slots)) {
+        tpl = tpl.replace(`{${k}}`, String(v));
+      }
+    }
+    return tpl;
+  };
+
+  const cleanDone = formatBatchProgress(
+    {
+      inProgress: false,
+      requestId: 'req_done',
+      state: 'completed',
+      total: 3,
+      completed: 3,
+      successCount: 2,
+      cachedCount: 1,
+      cooldownCount: 0,
+      authRequiredCount: 0,
+      errorCount: 0,
+      notRunCount: 0,
+    },
+    realT
+  );
+  expect(cleanDone).toBe('Query complete 3/3: updated 2, recent observations kept 1');
+  expect(cleanDone).not.toContain('0');
+
+  const nowMs = 1_710_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const critical = formatSubscriptionAndResets(
+    {
+      manual_resets_remaining: 1,
+      manual_resets_valid_until: nowSec + 1800,
+      manual_resets_observed_at_ms: nowMs - 60_000,
+    },
+    'en',
+    realT,
+    nowMs
+  );
+  expect(critical.manualResets?.urgency).toBe('critical');
+  expect(critical.manualResets?.expiresInSec).toBe(1800);
+
+  const soon = formatSubscriptionAndResets(
+    {
+      manual_resets_remaining: 2,
+      manual_resets_valid_until: nowSec + 12 * 3600,
+      manual_resets_observed_at_ms: nowMs - 60_000,
+    },
+    'en',
+    realT,
+    nowMs
+  );
+  expect(soon.manualResets?.urgency).toBe('soon');
 });
 
 

@@ -102,8 +102,24 @@ fn proxy_and_real_hardware() {
         "http://user:pass@a:8080",
         "file:///tmp/a",
         "http://a:8080?q=x",
+        "http://127.0.0.1",
+        "https://proxy.example.com",
+        "socks5://127.0.0.1",
+        "http://127.0.0.1:0",
     ] {
-        assert!(config::proxy(bad).is_err());
+        assert!(config::proxy(bad).is_err(), "expected {bad} rejected");
+    }
+    for ok_default_port in [
+        "http://127.0.0.1:80",
+        "http://[::1]:80",
+        "https://proxy.example.com:443",
+        "socks5://127.0.0.1:7898",
+        "socks5h://127.0.0.1:7898",
+    ] {
+        assert!(
+            config::proxy(ok_default_port).is_ok(),
+            "expected {ok_default_port} accepted"
+        );
     }
     c.proxy = "socks5h://127.0.0.1:7898".into();
     let a = config::arguments(
@@ -405,6 +421,11 @@ fn reject_links_and_malformed_preferences() {
     fs::write(&prefs, b"{\"intl\":\"wrong\"}").unwrap();
     assert!(profile::preferences(&root, &Config::default(), &machine()).is_err());
     assert_eq!(fs::read(&prefs).unwrap(), b"{\"intl\":\"wrong\"}");
+    fs::write(&prefs, b"{}").unwrap();
+    let local_state = root.join("Local State");
+    fs::write(&local_state, b"{\"dns_over_https\":\"wrong\"}").unwrap();
+    assert!(profile::preferences(&root, &Config::default(), &machine()).is_err());
+    assert_eq!(fs::read(&local_state).unwrap(), b"{\"dns_over_https\":\"wrong\"}");
     assert!(server::resource(&root, "../keep").is_none());
     assert!(server::resource(&root, "Default/Cache/keep").is_none());
     fs::remove_dir_all(root).unwrap();
@@ -415,6 +436,11 @@ fn preferences_preserve_assets_and_block_both_geolocation_modes() {
     let root = sample();
     fs::create_dir(root.join("Default")).unwrap();
     fs::write(root.join("Default/Preferences"),br#"{"bookmarks":{"keep":true},"profile":{"content_settings":{"exceptions":{"geolocation_with_options":{"site":{"setting":1}}}}}}"#).unwrap();
+    fs::write(
+        root.join("Local State"),
+        br#"{"os_crypt":{"encrypted_key":"keep-synthetic"}}"#,
+    )
+    .unwrap();
     profile::preferences(&root, &Config::default(), &machine()).unwrap();
     let value: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("Default/Preferences")).unwrap()).unwrap();
@@ -428,6 +454,20 @@ fn preferences_preserve_assets_and_block_both_geolocation_modes() {
         serde_json::json!({})
     );
     assert_eq!(value["dns_prefetching"]["enabled"], serde_json::json!(false));
+    assert_eq!(
+        value["net"]["network_prediction_options"],
+        serde_json::json!(2)
+    );
+    let local_state: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("Local State")).unwrap()).unwrap();
+    assert_eq!(
+        local_state["os_crypt"]["encrypted_key"],
+        serde_json::json!("keep-synthetic")
+    );
+    assert_eq!(
+        local_state["dns_over_https"]["mode"],
+        serde_json::json!("off")
+    );
     assert_eq!(config::accept_languages("ja"), "ja");
     assert_eq!(config::accept_languages("en-US"), "en-US,en");
     fs::remove_dir_all(root).unwrap();
@@ -995,6 +1035,7 @@ fn deep_probes_close_graphics_and_webrtc_checks() {
     assert_eq!(old_checks[9].status, "pending");
     let unknown_exit = network::Exit {
         hosting: None,
+        asn: None,
         isp: "Unlisted carrier".into(),
         ..host.clone()
     };
@@ -1006,4 +1047,445 @@ fn deep_probes_close_graphics_and_webrtc_checks() {
         network::checks(&m, &c, Some(&unknown), Some(&host), "148")[9].status,
         "pending"
     );
+
+    // RCN / AS6079 without upstream hosting flag resolves cleanly as ResidentialIsp with canonical label
+    let rcn_exit = network::parse(&serde_json::json!({
+        "ip": "198.51.100.42",
+        "country_code": "US",
+        "city": "Ashburn",
+        "timezone": "America/New_York",
+        "org": "RCN",
+        "asn": "AS6079"
+    }))
+    .unwrap();
+    assert_eq!(rcn_exit.hosting, Some(false));
+    assert_eq!(rcn_exit.isp, "RCN (Astound Broadband · AS6079)");
+    assert!(network::Report {
+        cores: 1,
+        exit: Some(rcn_exit.clone()),
+        ..Default::default()
+    }
+    .valid());
+    let rcn_report = network::Report {
+        exit: Some(rcn_exit.clone()),
+        ..unknown
+    };
+    assert_eq!(
+        network::checks(&m, &c, Some(&rcn_report), Some(&rcn_exit), "148")[9].status,
+        "ok"
+    );
+}
+
+#[test]
+fn launch_policy_blocks_restricted_direct_and_unsupported_exit_while_passing_us_proxy() {
+    use std::io::{BufRead, BufReader, Write};
+    let mut cn_machine = machine();
+    cn_machine.timezone = "Asia/Shanghai".into();
+    cn_machine.locale = "zh_CN".into();
+    cn_machine.locale_country = "CN".into();
+    cn_machine.languages = vec!["zh-CN".into()];
+
+    let empty_cfg = Config::default();
+    assert_eq!(
+        config::evaluate_browser_launch_policy_with_urls(
+            &empty_cfg,
+            &cn_machine,
+            true,
+            false,
+            &[]
+        )
+        .unwrap_err(),
+        "browser.error.proxyRequiredOnRestrictedHost"
+    );
+    assert!(config::evaluate_browser_launch_policy_with_urls(
+        &empty_cfg,
+        &cn_machine,
+        true,
+        true,
+        &[]
+    )
+    .is_ok());
+
+    let spawn_proxy_trace = |loc: &'static str| -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let body = format!("ip=198.51.100.42\nloc={loc}\n");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("http://{addr}")
+    };
+
+    let mut hk_cfg = Config::default();
+    hk_cfg.proxy = spawn_proxy_trace("HK");
+    assert_eq!(
+        config::evaluate_browser_launch_policy_with_urls(
+            &hk_cfg,
+            &cn_machine,
+            true,
+            false,
+            &["http://trace.example.invalid/cdn-cgi/trace"],
+        )
+        .unwrap_err(),
+        "browser.error.unsupportedExitCountry"
+    );
+
+    let mut us_cfg = Config::default();
+    us_cfg.proxy = spawn_proxy_trace("US");
+    assert!(config::evaluate_browser_launch_policy_with_urls(
+        &us_cfg,
+        &cn_machine,
+        true,
+        false,
+        &["http://trace.example.invalid/cdn-cgi/trace"],
+    )
+    .is_ok());
+}
+
+#[test]
+fn slot_materialization_prioritizes_slot_proxies_and_auto_heals_empty_proxy_without_touching_seed() {
+    let fixture = sample();
+    let root = fixture.join("browser");
+    crate::identities::private::directory(&root).unwrap();
+    let mut root_cfg = Config::default();
+    root_cfg.proxy = "http://127.0.0.1:7897".into();
+    config::save(&root, &root_cfg).unwrap();
+
+    let mut db = workspaces::database(&root).unwrap();
+    let owner_a = crate::identities::new_id().unwrap();
+    let owner_b = crate::identities::new_id().unwrap();
+    let make_record = |id: &str, name: &str| crate::identities::database::Record {
+        id: id.into(),
+        name: name.into(),
+        archive: format!("{id}.baga"),
+        saved_at: 1,
+        bytes: 1,
+        policy: crate::identities::Policy::default(),
+        empty: false,
+        account_key: Some(name.into()),
+    };
+    db.remember(&make_record(&owner_a, "Owner A")).unwrap();
+    db.remember(&make_record(&owner_b, "Owner B")).unwrap();
+    db.configure_browser(true, false, Some(&owner_a)).unwrap();
+    let scope_a = workspaces::ensure(&root).unwrap();
+    let mut donor_cfg = config::load(&scope_a).unwrap();
+    donor_cfg.proxy = "socks5://127.0.0.1:7899".into();
+    donor_cfg.follow_machine = false;
+    donor_cfg.language = "en-US".into();
+    donor_cfg.timezone = "America/New_York".into();
+    config::save(&scope_a, &donor_cfg).unwrap();
+
+    fs::write(
+        fixture.join("smart_relay_v1.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "slotProxies": {
+                owner_b.clone(): "http://127.0.0.1:17899"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (slot_b, seed_b) = db.ensure_identity_binding(&owner_b).unwrap();
+    let scope_b =
+        workspaces::ensure_slot_with_home_and_policy(&root, &db, &slot_b, None, true).unwrap();
+    let cfg_b = config::load(&scope_b).unwrap();
+    assert_eq!(cfg_b.seed, seed_b);
+    assert_eq!(cfg_b.proxy, "socks5://127.0.0.1:17899");
+    assert!(!cfg_b.follow_machine);
+    assert_eq!(cfg_b.timezone, "America/New_York");
+
+    // Remove slotProxies and clear scope_b proxy while customizing seed -> auto-heal restores donor proxy & timezone without touching seed!
+    fs::remove_file(fixture.join("smart_relay_v1.json")).unwrap();
+    let mut broken = cfg_b.clone();
+    broken.seed = 777_777;
+    broken.proxy.clear();
+    broken.follow_machine = true;
+    broken.timezone = "Asia/Shanghai".into();
+    config::save(&scope_b, &broken).unwrap();
+
+    workspaces::ensure_slot_with_home_and_policy(&root, &db, &slot_b, None, true).unwrap();
+    let healed = config::load(&scope_b).unwrap();
+    assert_eq!(healed.seed, 777_777, "auto-heal must never overwrite seed");
+    assert_eq!(healed.proxy, "socks5://127.0.0.1:7899");
+    assert!(!healed.follow_machine);
+    assert_eq!(healed.timezone, "America/New_York");
+
+    drop(db);
+    fs::remove_dir_all(fixture).unwrap();
+}
+
+#[test]
+fn parse_supports_multi_provider_geo_schemas_and_rejects_errors() {
+    let ipq = network::parse(&serde_json::json!({
+        "ip": "203.0.113.51",
+        "isp": { "asn": "AS6079", "org": "RCN", "isp": "RCN" },
+        "location": { "country": "United States", "country_code": "US", "city": "Ashburn", "timezone": "America/New_York" },
+        "risk": { "is_datacenter": false }
+    }))
+    .unwrap();
+    assert_eq!(ipq.country, "US");
+    assert_eq!(ipq.city, "Ashburn");
+    assert_eq!(ipq.timezone, "America/New_York");
+    assert_eq!(ipq.asn.as_deref(), Some("AS6079"));
+    assert_eq!(ipq.hosting, Some(false));
+
+    let ipinfo = network::parse(&serde_json::json!({
+        "ip": "203.0.113.52",
+        "city": "Ashburn",
+        "country": "US",
+        "org": "AS6079 RCN",
+        "timezone": "America/New_York"
+    }))
+    .unwrap();
+    assert_eq!(ipinfo.country, "US");
+    assert_eq!(ipinfo.asn.as_deref(), Some("AS6079"));
+    assert_eq!(ipinfo.hosting, Some(false));
+
+    let ipsb = network::parse(&serde_json::json!({
+        "ip": "203.0.113.53",
+        "country_code": "US",
+        "city": "Ashburn",
+        "timezone": "America/New_York",
+        "asn": 6079,
+        "isp": "Astound Broadband"
+    }))
+    .unwrap();
+    assert_eq!(ipsb.country, "US");
+    assert_eq!(ipsb.asn.as_deref(), Some("AS6079"));
+    assert_eq!(ipsb.hosting, Some(false));
+
+    let geojs = network::parse(&serde_json::json!({
+        "ip": "203.0.113.54",
+        "country_code": "US",
+        "city": "Los Angeles",
+        "timezone": "America/Los_Angeles",
+        "asn": 0,
+        "organization_name": "Unlisted Carrier"
+    }))
+    .unwrap();
+    assert_eq!(geojs.country, "US");
+    assert_eq!(geojs.isp, "Unlisted Carrier");
+    assert!(geojs.asn.is_none());
+    assert!(geojs.hosting.is_none());
+
+    assert!(network::parse(&serde_json::json!({"ip":"203.0.113.55","country":"United States"})).is_err());
+    assert!(network::parse(&serde_json::json!({"ip":"203.0.113.55","country_code":"USA","country":"US"})).is_err());
+    assert!(network::parse(&serde_json::json!({"ip":"203.0.113.55","country":"US","error":{"title":"Rate limit"}})).is_err());
+
+    // Hard datacenter ASN must override false is_datacenter from upstream without claiming ipquery source.
+    let idc_override = network::parse(&serde_json::json!({
+        "ip": "203.0.113.56",
+        "isp": { "asn": "AS14061", "org": "DigitalOcean, LLC", "isp": "DigitalOcean" },
+        "location": { "country_code": "US", "city": "New York", "timezone": "America/New_York" },
+        "risk": { "is_datacenter": false }
+    }))
+    .unwrap();
+    assert_eq!(idc_override.hosting, Some(true));
+    assert!(idc_override.hosting_source.is_none());
+}
+
+#[test]
+fn probe_deduplicates_failed_ipquery_origin_and_sets_source_on_direct_ipquery() {
+    use std::io::{BufRead, BufReader, Write};
+
+    // Case 1: api.ipquery.io returns 200 with risk.is_datacenter -> 1 request total, hosting_source="ipquery".
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "GET http://api.ipquery.io/?format=json HTTP/1.1");
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let body = r#"{"ip":"203.0.113.60","isp":{"asn":"AS12345","org":"Unlisted Carrier","isp":"Unlisted Carrier"},"location":{"country_code":"US","city":"Ashburn","timezone":"America/New_York"},"risk":{"is_datacenter":false}}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let exit = tauri::async_runtime::block_on(network::probe_with_classification(
+        &proxy,
+        &["http://api.ipquery.io/?format=json", "http://ipinfo.io/json"],
+        Some("http://api.ipquery.io/"),
+    ))
+    .unwrap();
+    assert_eq!(exit.ip, "203.0.113.60");
+    assert_eq!(exit.country, "US");
+    assert_eq!(exit.hosting, Some(false));
+    assert_eq!(exit.hosting_source.as_deref(), Some("ipquery"));
+    server.join().unwrap();
+
+    // Case 2: api.ipquery.io returns 429 -> falls back to ipinfo.io, skips duplicate classifier call, records rate_limited.
+    let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy2 = format!("http://{}", listener2.local_addr().unwrap());
+    let server2 = std::thread::spawn(move || {
+        for (expected, status, body) in [
+            (
+                "GET http://api.ipquery.io/?format=json HTTP/1.1",
+                "429 Too Many Requests",
+                "rate limit",
+            ),
+            (
+                "GET http://ipinfo.io/json HTTP/1.1",
+                "200 OK",
+                r#"{"ip":"203.0.113.61","country":"US","city":"Ashburn","timezone":"America/New_York","org":"AS12345 Unlisted Carrier"}"#,
+            ),
+        ] {
+            let (mut stream, _) = listener2.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), expected);
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let fallback = tauri::async_runtime::block_on(network::probe_with_classification(
+        &proxy2,
+        &["http://api.ipquery.io/?format=json", "http://ipinfo.io/json"],
+        Some("http://api.ipquery.io/"),
+    ))
+    .unwrap();
+    assert_eq!(fallback.ip, "203.0.113.61");
+    assert_eq!(fallback.country, "US");
+    assert_eq!(fallback.asn.as_deref(), Some("AS12345"));
+    assert_eq!(fallback.isp, "Unlisted Carrier");
+    assert!(fallback.hosting.is_none());
+    assert_eq!(fallback.hosting_error.as_deref(), Some("rate_limited"));
+    server2.join().unwrap();
+}
+
+#[test]
+fn probe_country_uses_trace_for_explicit_proxy_and_falls_back() {
+    use std::io::{BufRead, BufReader, Write};
+
+    // Case 1: Explicit proxy succeeds on lightweight trace without touching GeoIP services.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "GET http://trace.invalid/cdn-cgi/trace HTTP/1.1");
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let body = "fl=123\nip=203.0.113.70\nloc=US\n";
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let cc = tauri::async_runtime::block_on(network::probe_country_with_urls(
+        &proxy,
+        &["http://trace.invalid/cdn-cgi/trace"],
+        &["http://geo-unused.invalid/"],
+    ))
+    .unwrap();
+    assert_eq!(cc, "US");
+    server.join().unwrap();
+
+    // Case 2: Trace returns 503 -> falls back to GeoIP service.
+    let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy2 = format!("http://{}", listener2.local_addr().unwrap());
+    let server2 = std::thread::spawn(move || {
+        for (expected, status, body) in [
+            ("GET http://trace.invalid/cdn-cgi/trace HTTP/1.1", "503 Service Unavailable", "err"),
+            (
+                "GET http://geo.invalid/ HTTP/1.1",
+                "200 OK",
+                r#"{"ip":"203.0.113.71","country":"JP","timezone":"Asia/Tokyo"}"#,
+            ),
+        ] {
+            let (mut stream, _) = listener2.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), expected);
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let cc2 = tauri::async_runtime::block_on(network::probe_country_with_urls(
+        &proxy2,
+        &["http://trace.invalid/cdn-cgi/trace"],
+        &["http://geo.invalid/"],
+    ))
+    .unwrap();
+    assert_eq!(cc2, "JP");
+    server2.join().unwrap();
+
+    let parsed = network::parse_trace_exit("fl=123\nip=198.51.100.42\nloc=us\n").unwrap();
+    assert_eq!(parsed.country, "US");
+    assert_eq!(parsed.ip.as_deref(), Some("198.51.100.42"));
+    let bad_ip = network::parse_trace_exit("ip=not-an-ip\nloc=US\n").unwrap();
+    assert_eq!(bad_ip.country, "US");
+    assert_eq!(bad_ip.ip, None);
+    assert!(network::parse_trace_exit("ip=198.51.100.42\n").is_none());
 }

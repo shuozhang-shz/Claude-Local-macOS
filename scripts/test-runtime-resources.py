@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # [INPUT]: Repository-owned static resource mappings and isolated synthetic trees.
-# [OUTPUT]: Manifest/config/deployment resource contract regression results.
+# [OUTPUT]: Manifest and Tauri resource-map regressions, including macOS inherited resources.
 # [POS]: Synthetic only; never runs deployment or reads user installation data.
 # [PROTOCOL]: Update scripts/CLAUDE.md with changes to this test contract.
 import hashlib
@@ -14,7 +14,7 @@ MANIFEST = ROOT / "scripts/runtime-resources.json"
 
 
 class RuntimeResourceTests(unittest.TestCase):
-    def test_manifest_matches_both_tauri_resource_maps(self):
+    def test_manifest_matches_platform_resource_maps(self):
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         expected = manifest["resources"]
         self.assertEqual(manifest["schema"], 1)
@@ -23,6 +23,12 @@ class RuntimeResourceTests(unittest.TestCase):
             config = json.loads((ROOT / "src-tauri" / name).read_text(encoding="utf-8"))
             for source, destination in expected.items():
                 self.assertEqual(config["bundle"]["resources"].get(source), destination, name)
+        base = json.loads((ROOT / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+        macos = json.loads((ROOT / "src-tauri/tauri.macos.conf.json").read_text(encoding="utf-8"))
+        resources = base["bundle"]["resources"] | macos["bundle"]["resources"]
+        for source, destination in expected.items():
+            self.assertEqual(resources.get(source), destination, "macOS")
+        self.assertEqual(resources["../browser-runtime/Browser.zip"], "browser-runtime/Browser.zip")
 
     def test_manifest_paths_are_contained_and_synthetic_hashes_match(self):
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))

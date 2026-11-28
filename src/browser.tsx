@@ -1,10 +1,11 @@
 /**
- * [INPUT]: 原生浏览器/CLI归属快照、网络防漏断路器状态与事件、轻量窗口采样、真实观测事件、共享活动日志和双语文案。
- * [OUTPUT]: 明确所选浏览器/CLI与运行状态的环境控制台、关闭浏览器或切页后保留同槽位同配置实测结果、断路器保护关闭横幅与开关、冻结账号确认后的浏览器返回核验、缓存与高级设置。
+ * [INPUT]: 原生浏览器/CLI归属快照、身份列表只读绑定数（identities_read.browser.bound_ids）、网络防漏断路器状态与事件、轻量窗口采样、真实观测事件、共享活动日志、env-pages.css、Pika 图标与双语文案。
+ * [OUTPUT]: 顶部浏览器操作卡（四列去重发丝遥测条 + 状态胶囊 + 多绑定账号真实指纹温和提示 `[data-native-graphics-multi-hint]`）、分组标头、两列边线核验矩阵、双列水平数据清理区、高级设置（含真实设备指纹 native_graphics 单号/多号 Sift 防关联说明 `[data-native-graphics-hint]`）与安全确认弹窗。
  * [POS]: 浏览器交互边界；只展示配置、操作与真实观测，页面加载只读，系统对齐和登录删除必须由用户选择；全清理使用默认取消且需勾选确认的 AlertDialog，不新增备份，不影响其他身份资料。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { Button, Input, Select, Checkbox, Disclosure } from 'cromma-ui';
+import { Refresh, WindowBrowser, EraserDefault } from 'cromma-ui/pika';
 import { useEffect, useRef, useState } from 'react';
 import { useI18n } from './i18n';
 import { invoke } from '@tauri-apps/api/core';
@@ -12,11 +13,13 @@ import { listen } from '@tauri-apps/api/event';
 import { AppDialog } from './dialog';
 import { CleanupActivity, useCleanupActivity } from './cleaner-activity';
 import { type BrowserConfig, type BrowserState, type KillSwitchState } from './browser-model';
+import type { IdentityState } from './identity-model';
 import { formatBytes } from './cleaner-model';
 import { usePageRefresh } from './app-events';
 import {maskDisplayName, usePreferences} from './settings-model';
 import {useBrowserRuntime} from './use-browser-runtime';
 import {areCliAndBrowserProxiesAligned, toBrowserSocks5ProxyFromCli} from './risk-model';
+import './env-pages.css';
 
 export function BrowserPanel({ onBusy }: {
     onBusy?: (busy: boolean) => void;
@@ -28,10 +31,16 @@ export function BrowserPanel({ onBusy }: {
     const gate = useRef(false), live = useRef(true), snapshotSequence = useRef(0);
     const [accepted, setAccepted] = useState(false), [advancedOpen, setAdvancedOpen] = useState(false);
     const [returnCliBrowser, setReturnCliBrowser] = useState<{expectedIdentity: string; name: string} | null>(null);
+    const [boundAccountCount, setBoundAccountCount] = useState(0);
     const browserRuntime = useBrowserRuntime(state?.active_browser_slot, !!state && !busy);
     const activity = useCleanupActivity();
     const [clock, setClock] = useState(Date.now);
-    useEffect(() => { const timer = window.setInterval(() => setClock(Date.now()), 30000); return () => window.clearInterval(timer); }, []);
+    useEffect(() => {
+        const tick = () => { if (!document.hidden) setClock(Date.now()); };
+        const timer = window.setInterval(tick, 30000);
+        document.addEventListener('visibilitychange', tick);
+        return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
+    }, []);
     useEffect(() => { onBusy?.(!!busy); return () => onBusy?.(false); }, [busy, onBusy]);
     async function refreshKillSwitch() {
         const ks = await invoke<KillSwitchState>('browser_kill_switch_state').catch(() => null);
@@ -69,6 +78,13 @@ export function BrowserPanel({ onBusy }: {
                 setDraft(next.config);
         }
         void refreshKillSwitch();
+        void invoke<IdentityState>('identities_read')
+            .then(idState => {
+                if (live.current && Array.isArray(idState?.browser?.bound_ids)) {
+                    setBoundAccountCount(idState.browser.bound_ids.length);
+                }
+            })
+            .catch(() => {});
         return next;
     }
     usePageRefresh(() => {
@@ -138,15 +154,36 @@ export function BrowserPanel({ onBusy }: {
     const hasMismatch = checks.some(x => x.status === 'mismatch');
     const isStale = !!state?.report_received_at && (clock - state.report_received_at > 10 * 60 * 1000);
     const hasObservation = Boolean(state?.report_received_at || state?.report);
-    const showSummary = isStale || allChecksOk || hasMismatch || hasObservation;
+    const checksPassed = allChecksOk && !isStale;
+    const showWarnSummary = isStale || hasMismatch || (hasObservation && !allChecksOk);
     const browserIdentityName = state?.identity ? maskDisplayName(state.identity.name, state.identity.email, prefs.privacyMask) : t('browser.identityUnknown');
     const cliIdentityName = state?.cli_identity ? maskDisplayName(state.cli_identity.name, state.cli_identity.email, prefs.privacyMask) : t('browser.identityUnknown');
+    const cliTelemetryMeta = !state
+        ? t('读取中…')
+        : state.cli_expected_identity
+            ? t(state.identity?.status === 'linked' ? 'quick.browserLinked' : 'quick.browserIndependent')
+            : t('browser.identityUnknown');
+    const profileBaseMeta = !state
+        ? t('读取中…')
+        : state.identity?.status === 'warming'
+            ? `${t('warming.verificationOwner')} · ${t('warming.cliUnaffectedShort')}`
+            : t('browserSafety.isolatedProfile');
+    const profileTelemetryMeta = state?.engine_version ? `${profileBaseMeta} · ${state.engine_version}` : profileBaseMeta;
+    const routeLabel = draft?.proxy ? draft.proxy : t('browserSafety.proxyManaged');
+    const showTimestampPill = Boolean(state?.report_received_at || browserRuntime.status === 'running');
+    const multiBoundNativeGraphicsHint = Boolean(draft?.native_graphics && boundAccountCount >= 2);
+    const showHeroAlerts = Boolean(
+        (!!state && !state.cli_expected_identity) ||
+        (state?.identity?.status && !['linked', 'draft', 'warming'].includes(state.identity.status)) ||
+        (state?.identity?.cli_proxy && !areCliAndBrowserProxiesAligned(draft?.proxy, state.identity.cli_proxy)) ||
+        multiBoundNativeGraphicsHint,
+    );
     function edit<K extends keyof BrowserConfig>(key: K, value: BrowserConfig[K]) { setDraft(old => old ? { ...old, [key]: value } : old); }
     return <section className="system-page browser-page">
-        <div className="cleanup-title">
+        <header className="cleanup-title browser-header">
             <div><h1>{t("浏览环境")}</h1></div>
-            <Button size="small" variant="secondary" disabled={!!busy} onClick={() => void act('browser_read')}>{t("刷新状态")}</Button>
-        </div>
+            <Button size="small" variant="secondary" disabled={!!busy} leftIcon={<Refresh size={15} aria-hidden="true" />} onClick={() => void act('browser_read')}>{t("刷新状态")}</Button>
+        </header>
         {error && <p role="alert" className="system-feedback error">{t(error)}</p>}
         {killSwitch?.triggered && (
             <div className="identity-recovery browser-kill-switch-banner" role="alert" data-kill-switch-banner>
@@ -160,7 +197,11 @@ export function BrowserPanel({ onBusy }: {
                                       expected: killSwitch.expected_country || '-',
                                       observed: killSwitch.observed_country || '-',
                                   })
-                                : t('browser.killSwitch.reasonGeneric')}
+                                : killSwitch.reason_code === 'exit_datacenter'
+                                    ? t('browser.killSwitch.reasonExitDatacenter', {
+                                          observed: killSwitch.observed_country || '-',
+                                      })
+                                    : t('browser.killSwitch.reasonGeneric')}
                     </p>
                 </div>
                 <Button size="small" variant="secondary" data-kill-switch-dismiss disabled={killSwitchBusy} onClick={() => void dismissKillSwitch()}>
@@ -171,15 +212,16 @@ export function BrowserPanel({ onBusy }: {
         {!!changed && <p className="system-hint">{t("先保存指纹设置，再启动浏览器或对齐机器。")}</p>}
 
         <div className="browser-sections">
-            <div className="network-action-card browser-hero-card">
-                <div className="browser-hero-top">
-                    <div className="network-action-head">
+            <section className="settings-card browser-hero-card">
+                <div className="browser-hero-bar">
+                    <div className="browser-hero-title-row">
+                        <span className="settings-icon-badge" aria-hidden="true"><WindowBrowser size={16} /></span>
                         <h2>{t('browser.environmentTitle')}</h2>
                         <span data-browser-runtime={browserRuntime.status} className={`identity-policy-mode ${browserRuntime.status === 'running' ? 'ok' : ''}`}>
                             {t(`browser.runtime${browserRuntime.status === 'running' ? 'Running' : browserRuntime.status === 'closed' ? 'Closed' : 'Unknown'}`)}
                         </span>
                     </div>
-                    <div className="network-action-buttons">
+                    <div className="browser-hero-actions">
                         <Button variant="secondary" size="small" disabled={disabled || !state?.engine_ready || !!changed} loading={busy === 'browser_launch'} onClick={() => void act('browser_launch')}>
                             {browserRuntime.status === 'running' ? t("重新打开实测页") : t("打开浏览器并实测")}
                         </Button>
@@ -193,19 +235,42 @@ export function BrowserPanel({ onBusy }: {
                         }}>{t('browser.returnToCli')}</Button>
                     </div>
                 </div>
-                <div className="browser-hero-body">
-                    <div className="browser-hero-meta">
-                        <span className="browser-context-pill" data-current-cli-identity>{t('browser.currentCliIdentity', {name: cliIdentityName})}</span>
-                        <span className={`browser-context-pill ${state?.identity?.status === 'warming' ? 'is-warming' : 'is-cli'}`} data-current-browser-identity>
-                            {t(state?.identity?.status === 'warming' ? 'browser.currentWarmingIdentity' : 'browser.currentBrowserIdentity', {name: browserIdentityName})}
-                        </span>
-                        <span className="browser-scope-badge" data-browser-verification-scope>{t('browser.verificationScope')}</span>
+                <div className="env-telemetry-strip browser-telemetry-strip">
+                    <div className="env-telemetry-cell" data-current-cli-identity>
+                        <div className="env-telemetry-head">
+                            <span className={`env-status-dot ${state?.cli_expected_identity ? 'is-ready' : state ? 'is-pending' : ''}`} aria-hidden="true" />
+                            <span className="env-telemetry-label">{t('browser.telemetryCliLabel')}</span>
+                        </div>
+                        <strong title={t('browser.currentCliIdentity', {name: cliIdentityName})}>{cliIdentityName}</strong>
+                        <small title={cliTelemetryMeta}>{cliTelemetryMeta}</small>
                     </div>
-                    {!!state && !state.cli_expected_identity && <p className="identity-policy-hint">{t('browser.cliIdentityUnavailable')}</p>}
+                    <div className="env-telemetry-cell" data-current-browser-identity>
+                        <div className="env-telemetry-head">
+                            <span className={`env-status-dot ${state?.identity?.status === 'warming' ? 'is-warming' : state?.identity?.status === 'linked' ? 'is-ready' : state?.identity?.status === 'mismatch' ? 'is-failed' : state ? 'is-pending' : ''}`} aria-hidden="true" />
+                            <span className="env-telemetry-label">{t('browser.telemetryProfileLabel')}</span>
+                        </div>
+                        <strong title={t(state?.identity?.status === 'warming' ? 'browser.currentWarmingIdentity' : 'browser.currentBrowserIdentity', {name: browserIdentityName})}>{browserIdentityName}</strong>
+                        <small title={profileTelemetryMeta}>{profileTelemetryMeta}</small>
+                    </div>
+                    <div className="env-telemetry-cell">
+                        <div className="env-telemetry-head">
+                            <span className={`env-status-dot ${killSwitch?.triggered ? 'is-failed' : (killSwitch?.enabled ?? true) ? 'is-ready' : 'is-pending'}`} aria-hidden="true" />
+                            <span className="env-telemetry-label">{t('browser.telemetryRouteLabel')}</span>
+                        </div>
+                        <strong title={routeLabel}>{routeLabel}</strong>
+                        <small>{t((killSwitch?.enabled ?? true) ? 'browser.killSwitchActive' : 'browser.killSwitchPaused')}</small>
+                    </div>
+                    <div className="env-telemetry-cell" data-browser-verification-scope>
+                        <div className="env-telemetry-head">
+                            <span className={`env-status-dot ${hasMismatch ? 'is-failed' : checksPassed ? 'is-ready' : isStale ? 'is-pending' : ''}`} aria-hidden="true" />
+                            <span className="env-telemetry-label">{t('browser.telemetryScopeLabel')}</span>
+                        </div>
+                        <p className="env-telemetry-scope browser-scope-note" title={t('browser.verificationScope')}>{t('browser.verificationScope')}</p>
+                    </div>
                 </div>
-                {((state?.identity?.status && !['linked', 'draft', 'warming'].includes(state.identity.status)) ||
-                  (state?.identity?.cli_proxy && !areCliAndBrowserProxiesAligned(draft?.proxy, state.identity.cli_proxy))) && (
-                    <div className="browser-hero-body">
+                {showHeroAlerts && (
+                    <div className="browser-hero-alerts">
+                        {!!state && !state.cli_expected_identity && <p className="identity-policy-hint">{t('browser.cliIdentityUnavailable')}</p>}
                         {state?.identity?.status && !['linked', 'draft', 'warming'].includes(state.identity.status) && (
                             <p className="identity-policy-hint">
                                 {t(`browserSafety.status_${state.identity.status}`)}
@@ -217,91 +282,110 @@ export function BrowserPanel({ onBusy }: {
                                 <Button variant="secondary" size="small" disabled={disabled} onClick={() => { edit('proxy', toBrowserSocks5ProxyFromCli(state?.identity?.cli_proxy)); setAdvancedOpen(true); }}>{t("browserSafety.syncCliProxy")}</Button>
                             </p>
                         )}
+                        {multiBoundNativeGraphicsHint && (
+                            <p className="identity-policy-hint" data-native-graphics-multi-hint>
+                                {t('browserSafety.nativeGraphicsMultiBoundHint', { count: boundAccountCount })}
+                            </p>
+                        )}
                     </div>
                 )}
+            </section>
+
+            <div className="settings-group-heading">
+                <span className="settings-group-bar" aria-hidden="true" />
+                <h2>{t('browser.checksGroupTitle')}</h2>
             </div>
 
-            <div className="browser-checks">
+            <section className="settings-card browser-checks">
                 <div className="browser-checks-head">
-                    <div className="network-action-head">
+                    <div className="browser-checks-title-row">
                         <h2>{t('browser.observationTitle', {name: t(state?.region?.label || "自定义环境")})}</h2>
-                        <span className={`identity-policy-mode ${isStale ? 'attention' : ''}`}>
-                            {state?.report_received_at
-                                ? isStale
-                                    ? t("browserSafety.reportStale", { v0: new Date(state.report_received_at).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') }) || `检测已过时（>10分钟）· 上次回报 ${new Date(state.report_received_at).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US')}`
-                                    : (state.running && browserRuntime.status !== 'closed')
-                                        ? t("已连接 · 回报 {v0}", { v0: new Date(state.report_received_at).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') })
-                                        : t("browserSafety.reportRetained", { v0: new Date(state.report_received_at).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') })
-                                : browserRuntime.status === 'running'
-                                    ? t("等待浏览器回报")
-                                    : t(browserRuntime.status === 'closed' ? 'browser.runtimeClosed' : 'browser.runtimeUnknown')}
-                        </span>
+                        {checksPassed && (
+                            <span className="identity-policy-mode ok">{t("检测通过")}</span>
+                        )}
+                        {showTimestampPill && (
+                            <span className={`identity-policy-mode ${isStale ? 'attention' : checksPassed ? 'ok' : ''}`}>
+                                {state?.report_received_at
+                                    ? isStale
+                                        ? t("browserSafety.reportStale", { v0: new Date(state.report_received_at).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') }) || `检测已过时（>10分钟）· 上次回报 ${new Date(state.report_received_at).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US')}`
+                                        : (state.running && browserRuntime.status !== 'closed')
+                                            ? t("已连接 · 回报 {v0}", { v0: new Date(state.report_received_at).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') })
+                                            : t("browserSafety.reportRetained", { v0: new Date(state.report_received_at).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US') })
+                                    : t("等待浏览器回报")}
+                            </span>
+                        )}
                     </div>
-                    <div className="network-action-buttons">
+                    <div className="browser-checks-actions">
                         <Button variant="secondary" size="small" disabled={disabled} loading={busy === 'browser_check'} onClick={() => void act('browser_check')}>{t("检测机器出口")}</Button>
                         <Button variant="secondary" size="small" disabled={disabled || state?.running || !!changed} onClick={() => setConfirm('align')}>{t("对齐美国系统环境")}</Button>
                     </div>
                 </div>
-                {showSummary && (
-                    <div className={`browser-check-summary ${allChecksOk && !isStale ? 'ok' : 'warn'}`}>
+                {showWarnSummary && (
+                    <div className="browser-check-summary warn">
                         <span>
                             {isStale
                                 ? t("browserSafety.staleSummary")
-                                : allChecksOk
-                                    ? t("检测通过")
-                                    : t(hasMismatch ? "检测未通过" : "检测未完成")}
+                                : t(hasMismatch ? "检测未通过" : "检测未完成")}
                         </span>
                     </div>
                 )}
-                <div className="browser-check-grid">
-                    {checks.map(x => (
-                        <div className={`browser-check check-${x.status}`} key={x.id}>
-                            <span aria-label={t(x.status === 'ok' ? "已核验" : x.status === 'mismatch' ? "存在冲突" : "尚未核验")}>
-                                {x.status === 'ok' ? '✓' : x.status === 'mismatch' ? '!' : '—'}
-                            </span>
-                            <div>
-                                <strong>{t(x.title)}</strong>
-                                <p>{t(x.detail)}</p>
+                {checks.length > 0 && (
+                    <div className="browser-check-grid">
+                        {checks.map(x => (
+                            <div className={`browser-check check-${x.status}`} key={x.id}>
+                                <span aria-label={t(x.status === 'ok' ? "已核验" : x.status === 'mismatch' ? "存在冲突" : "尚未核验")}>
+                                    {x.status === 'ok' ? '✓' : x.status === 'mismatch' ? '!' : '—'}
+                                </span>
+                                <div className="browser-check-copy">
+                                    <strong>{t(x.title)}</strong>
+                                    <p title={t(x.detail)}>{t(x.detail)}</p>
+                                </div>
                             </div>
-                        </div>
-                    ))}
-                </div>
-                {state?.report?.error && <p className="system-feedback error">{t("浏览器出口检测：")}{t(state.report.error)}</p>}
+                        ))}
+                    </div>
+                )}
+                {state?.report?.error && <p className="system-feedback error browser-report-error">{t("浏览器出口检测：")}{t(state.report.error)}</p>}
+            </section>
+
+            <div className="settings-group-heading">
+                <span className="settings-group-bar" aria-hidden="true" />
+                <h2>{t('browser.dataGroupTitle')}</h2>
             </div>
 
-            <div className="network-action-card browser-data-card">
-                <div className="browser-data-header">
-                    <h2>{t("浏览器数据")}</h2>
-                    <span className={`identity-policy-mode ${state?.running ? '' : 'ok'}`}>
-                        {state?.running ? t("browserSafety.closeBeforeClean") : `${t("日常释放缓存")} · ${formatBytes(cache.reduce((sum, x) => sum + x.bytes, 0))}`}
-                    </span>
-                </div>
+            <section className="settings-card browser-data-card">
+                {state?.running && (
+                    <div className="browser-data-notice">
+                        <span>{t("browserSafety.closeBeforeClean")}</span>
+                    </div>
+                )}
                 <div className="browser-data-scenarios">
                     <div className="browser-scenario-card">
-                        <div className="browser-scenario-top">
+                        <span className="settings-icon-badge" aria-hidden="true"><EraserDefault size={16} /></span>
+                        <div className="browser-scenario-copy">
                             <div className="browser-scenario-head">
                                 <strong>{t("日常释放缓存")}</strong>
                                 <span className="identity-policy-mode ok">{formatBytes(cache.reduce((sum, x) => sum + x.bytes, 0))}</span>
                             </div>
-                            <Button variant="secondary" size="small" disabled={disabled || state?.running || !cache.length || !!state?.cache_error} loading={busy === 'browser_clear'} onClick={() => void act('browser_clear', { includeSiteData: false })}>{t("一键清理缓存")}</Button>
+                            <p className="browser-scenario-desc">{t("安全清理网页图片与脚本缓存，保留 Claude 登录状态、书签与密码（需先关闭浏览器）。")}</p>
                         </div>
-                        <p className="browser-scenario-desc">{t("安全清理网页图片与脚本缓存，保留 Claude 登录状态、书签与密码（需先关闭浏览器）。")}</p>
+                        <Button variant="secondary" size="small" disabled={disabled || state?.running || !cache.length || !!state?.cache_error} loading={busy === 'browser_clear'} onClick={() => void act('browser_clear', { includeSiteData: false })}>{t("一键清理缓存")}</Button>
                     </div>
                     <div className="browser-scenario-card">
-                        <div className="browser-scenario-top">
+                        <span className="settings-icon-badge" aria-hidden="true"><Refresh size={16} /></span>
+                        <div className="browser-scenario-copy">
                             <div className="browser-scenario-head">
                                 <strong>{t("深度重置当前浏览器")}</strong>
                             </div>
-                            <Button variant="secondary" size="small" disabled={disabled || state?.running} loading={busy === 'browser_reset'} onClick={() => { setAccepted(false); setConfirm('reset'); }}>{t("全清理")}</Button>
+                            <p className="browser-scenario-desc">{t("仅在当前身份网页出现异常风控时使用；将清空当前身份的 Cookie、登录状态与扩展，不影响其他身份。")}</p>
                         </div>
-                        <p className="browser-scenario-desc">{t("仅在当前身份网页出现异常风控时使用；将清空当前身份的 Cookie、登录状态与扩展，不影响其他身份。")}</p>
+                        <Button variant="secondary" size="small" disabled={disabled || state?.running} loading={busy === 'browser_reset'} onClick={() => { setAccepted(false); setConfirm('reset'); }}>{t("全清理")}</Button>
                     </div>
                 </div>
                 {state?.cache_error && <p role="alert" className="browser-cache-error">{t(state.cache_error)}</p>}
                 <Disclosure className="browser-cache-details" triggerClassName="browser-cache-trigger" summary={`${t("查看底层缓存目录明细")} (${cache.length})`}>
                     <div className="browser-cache">{state?.cache.length ? state.cache.map(x => <div key={x.path}><span>{x.path}</span><small>{x.login ? t("站点数据") : formatBytes(x.bytes)}</small></div>) : <p className="browser-cache-empty">{t("未发现缓存项目。")}</p>}</div>
                 </Disclosure>
-            </div>
+            </section>
 
             <Disclosure className="identity-policy browser-advanced-panel" triggerClassName="identity-policy-trigger" open={advancedOpen || !!changed} onOpenChange={setAdvancedOpen}
                 summary={<strong>{t("browserSafety.settingsTitle")}</strong>}
@@ -315,7 +399,7 @@ export function BrowserPanel({ onBusy }: {
                         </div>
                         <div>
                             <label htmlFor="browser-proxy">{t("浏览器代理")}</label>
-                            <Input id="browser-proxy" placeholder="http://127.0.0.1:7897" value={draft?.proxy || ''} disabled={disabled || state?.running} onChange={e => edit('proxy', e.currentTarget.value)} />
+                            <Input id="browser-proxy" placeholder="socks5://127.0.0.1:7899" value={draft?.proxy || ''} disabled={disabled || state?.running} onChange={e => edit('proxy', e.currentTarget.value)} />
                             <p className="system-hint">{t("留空使用 TUN；指定代理须含端口。")}</p>
                         </div>
                     </div>
@@ -341,6 +425,7 @@ export function BrowserPanel({ onBusy }: {
                             <Button variant="secondary" size="small" disabled={disabled || state?.running || !changed} loading={busy === 'browser_save'} onClick={() => draft && void act('browser_save', { config: draft })}>{t("保存设置")}</Button>
                         </div>
                     </div>
+                    <p className="system-hint browser-fingerprint-hint" data-native-graphics-hint>{t(draft?.native_graphics ? 'browserSafety.nativeGraphicsOnHint' : 'browserSafety.nativeGraphicsOffHint')}</p>
                 </div>
             </Disclosure>
         </div>

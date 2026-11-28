@@ -1,7 +1,7 @@
-// [INPUT]: Bounded Claude Code usage JSONL, identity HMAC keys, private SQLite ledger and optional IANA display timezone.
-// [OUTPUT]: Conserved scoped aggregates, proven session/activity counts, live HMAC identity registration, historical-only fallback and account-isolated HUD telemetry.
+// [INPUT]: Bounded Claude Code usage JSONL (both `~/.claude/projects` and active/idle `cli-slots/<record_id>/projects`), identity HMAC keys, private SQLite ledger and optional IANA display timezone.
+// [OUTPUT]: Conserved scoped aggregates, per-account model/effort breakdowns, proven session/activity counts, live HMAC identity registration, historical-only fallback, live subagent slot usage attribution and account-isolated HUD telemetry (15s incremental project-ingest throttle).
 // [POS]: Read-only Claude source consumer and pre-switch collection boundary; never writes credentials, Claude configuration, archives or quota ledgers.
-// [PROTOCOL]: Complete-line offsets, bounded prefix/tail hashes, and bounded cursor effort context live only in the usage ledger; identity database user_version remains 3. See identities/CLAUDE.md.
+// [PROTOCOL]: Complete-line offsets, zero-open unchanged cursor fast path (no per-file owner query before skip), damaged-cursor caching with warning replay, write-free empty scans, bounded prefix/tail hashes, validated in-process snapshot cache, and v3 object/string cursor effort context live only in the usage ledger; identity database user_version remains 3. See identities/CLAUDE.md.
 use super::{catalog, private};
 use chrono::{DateTime, Datelike, Days, LocalResult, NaiveDate, TimeZone, Utc};
 use chrono_tz::{GapInfo, Tz};
@@ -20,13 +20,25 @@ use tauri::Manager;
 
 #[path = "usage_attribution.rs"]
 mod attribution;
+#[path = "usage_logs.rs"]
+pub mod logs;
 #[cfg(test)]
 #[path = "usage_reliability_tests.rs"]
 mod reliability_tests;
+#[cfg(test)]
+#[path = "usage_perf_tests.rs"]
+mod perf_tests;
 
 const MAX_DEPTH: usize = 6;
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MIN_DURATION_MS: u64 = 50;
+const MAX_DURATION_MS: u64 = 1_200_000;
+const MONITOR_INGEST_INTERVAL_SEC: u64 = 15;
 static USAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn monitor_scan_due(clock: u64, last_scan: u64) -> bool {
+    clock.saturating_sub(last_scan) >= MONITOR_INGEST_INTERVAL_SEC
+}
 
 #[derive(Clone, Default, Serialize)]
 pub struct UsageTotals {
@@ -48,6 +60,20 @@ pub struct UsageAccount {
     pub email: Option<String>,
     pub current: bool,
     pub totals: UsageTotals,
+}
+#[derive(Clone, Serialize)]
+pub struct UsageAccountSummary {
+    pub id: String,
+    pub name: String,
+    pub email: Option<String>,
+    pub current: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slot_active: bool,
+    pub totals: UsageTotals,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<UsageModel>,
 }
 #[derive(Clone, Serialize)]
 pub struct UsageDaily {
@@ -96,7 +122,7 @@ pub struct UsageSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<UsageActivity>,
     pub unattributed: UsageTotals,
-    pub accounts: Vec<UsageAccount>,
+    pub accounts: Vec<UsageAccountSummary>,
     pub daily: Vec<UsageDaily>,
     pub granularity: String,
     pub models: Vec<UsageModel>,
@@ -178,8 +204,15 @@ pub(super) struct Event {
     pub session_key: Option<String>,
     pub session_start: Option<u64>,
     pub ts: u64,
+    pub ts_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub request_start_ms: Option<u64>,
     pub model: String,
     pub effort: String,
+    pub stop_reason: String,
+    pub tool_count: u32,
+    pub speed: String,
+    pub source_kind: String,
     pub counts: Counts,
     pub account: Option<String>,
     pub weak: bool,
@@ -198,7 +231,7 @@ fn now() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
-pub(super) const USAGE_PARSER_VERSION: i64 = 2;
+pub(super) const USAGE_PARSER_VERSION: i64 = 6;
 pub(super) const MAX_EFFORT_RECOVERY_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug)]
@@ -209,6 +242,102 @@ pub(super) struct FileCursor {
     pub guard: String,
     pub effort: String,
     pub parser_version: i64,
+    /// A terminated line before `offset` was invalid or oversized. Such lines never become
+    /// valid later, so the cursor is cached and the warning is replayed from this flag.
+    pub damaged: bool,
+}
+
+/// One completed file cursor produced by a scan and committed by `persist_scan`.
+#[derive(Clone, Debug)]
+pub(super) struct CursorUpdate {
+    pub key: String,
+    pub size: u64,
+    pub mtime: u64,
+    pub offset: u64,
+    pub guard: String,
+    pub effort: String,
+    pub parser_version: i64,
+    pub damaged: bool,
+}
+
+/// In-process record of the newest scan per ledger path. Empty scans update this instead of
+/// committing a durable write every few seconds; the durable `meta.last_scan` is refreshed at
+/// most once per `LAST_SCAN_PERSIST_SECS` or together with real ledger changes.
+static LAST_SCAN: std::sync::Mutex<Option<HashMap<String, u64>>> = std::sync::Mutex::new(None);
+const LAST_SCAN_PERSIST_SECS: u64 = 60;
+
+fn ledger_key(conn: &Connection) -> String {
+    conn.path().unwrap_or_default().to_string()
+}
+
+fn remember_scan(conn: &Connection, at: u64) {
+    let mut guard = LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let entry = map.entry(ledger_key(conn)).or_insert(0);
+    *entry = (*entry).max(at);
+}
+
+fn persisted_last_scan(conn: &Connection) -> Option<u64> {
+    conn.query_row("SELECT value FROM meta WHERE key='last_scan'", [], |r| {
+        r.get::<_, String>(0)
+    })
+    .optional()
+    .ok()
+    .flatten()
+    .and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Newest completed scan known to this process or persisted by an earlier run.
+fn effective_last_scan(conn: &Connection) -> Option<u64> {
+    let memory = LAST_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&ledger_key(conn)).copied());
+    match (persisted_last_scan(conn), memory) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn load_cursors(conn: &Connection) -> HashMap<String, FileCursor> {
+    let mut known = HashMap::new();
+    if let Ok(mut q) = conn.prepare(
+        "SELECT file_key,size,mtime,offset,guard,COALESCE(effort,''),COALESCE(parser_version,0),COALESCE(damaged,0) FROM files",
+    ) {
+        if let Ok(rows) = q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                FileCursor {
+                    size: r.get::<_, i64>(1)?.max(0) as u64,
+                    mtime: r.get::<_, i64>(2)?.max(0) as u64,
+                    offset: r.get::<_, i64>(3)?.max(0) as u64,
+                    guard: r.get::<_, String>(4)?,
+                    effort: r.get::<_, String>(5)?,
+                    parser_version: r.get::<_, i64>(6)?,
+                    damaged: r.get::<_, i64>(7)? != 0,
+                },
+            ))
+        }) {
+            known.extend(rows.flatten());
+        }
+    }
+    known
+}
+
+fn load_boundaries(conn: &Connection) -> Vec<(u64, Option<String>)> {
+    let mut boundaries = Vec::new();
+    if let Ok(mut q) = conn.prepare("SELECT ts,account_key FROM boundaries ORDER BY ts") {
+        if let Ok(rows) = q.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, Option<String>>(1)?,
+            ))
+        }) {
+            boundaries.extend(rows.flatten());
+        }
+    }
+    boundaries
 }
 
 fn clean_model(v: &Value) -> String {
@@ -235,16 +364,461 @@ fn clean_effort_str(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn extract_effort_value(v: &Value) -> Option<&str> {
+    v.as_str()
+        .or_else(|| v.get("level").and_then(Value::as_str))
+        .or_else(|| v.get("effort").and_then(Value::as_str))
+        .or_else(|| v.get("effortLevel").and_then(Value::as_str))
+}
+
 fn clean_effort(obj: &Value, msg: &Value) -> String {
     let raw = obj
         .get("perTurnEffort")
-        .and_then(Value::as_str)
-        .or_else(|| obj.get("effort").and_then(Value::as_str))
-        .or_else(|| msg.get("perTurnEffort").and_then(Value::as_str))
-        .or_else(|| msg.get("effort").and_then(Value::as_str))
+        .and_then(extract_effort_value)
+        .or_else(|| obj.get("effort").and_then(extract_effort_value))
+        .or_else(|| msg.get("perTurnEffort").and_then(extract_effort_value))
+        .or_else(|| msg.get("effort").and_then(extract_effort_value))
+        .or_else(|| msg.pointer("/output_config/effort").and_then(extract_effort_value))
+        .or_else(|| obj.pointer("/output_config/effort").and_then(extract_effort_value))
         .unwrap_or("")
         .trim();
     clean_effort_str(raw)
+}
+
+pub(super) fn parse_iso_epoch_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Ok(epoch) = s.parse::<u64>() {
+        if epoch > 1_000_000_000_000 {
+            return Some(epoch);
+        }
+        return (epoch > 1_000_000_000).then(|| epoch.saturating_mul(1000));
+    }
+    let sec = super::profile::parse_iso_epoch_sec(s)?;
+    let mut ms: u64 = 0;
+    if let Some(rest) = s.get(19..) {
+        if let Some(frac) = rest.strip_prefix('.') {
+            let digits: Vec<u8> = frac
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .take(3)
+                .collect();
+            if !digits.is_empty() {
+                let mut val: u64 = 0;
+                for &d in &digits {
+                    val = val * 10 + (d - b'0') as u64;
+                }
+                for _ in digits.len()..3 {
+                    val *= 10;
+                }
+                ms = val;
+            }
+        }
+    }
+    sec.checked_mul(1000)?.checked_add(ms)
+}
+
+fn clean_stop_reason(msg: &Value) -> String {
+    let raw = msg
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "end_turn"
+        | "tool_use"
+        | "max_tokens"
+        | "stop_sequence"
+        | "refusal"
+        | "pause_turn"
+        | "model_context_window_exceeded" => raw,
+        _ => String::new(),
+    }
+}
+
+fn clean_speed(usage: &Value) -> String {
+    let raw = usage
+        .get("speed")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "standard" | "fast" | "ultrafast" => raw,
+        _ => String::new(),
+    }
+}
+
+fn extract_tool_use_ids(msg: &Value, line_seq: usize) -> Vec<String> {
+    let Some(arr) = msg.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, item) in arr.iter().enumerate() {
+        if item.get("type").and_then(Value::as_str) == Some("tool_use") {
+            if let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(id.to_string());
+            } else {
+                out.push(format!("anon:{line_seq}:{i}"));
+            }
+        }
+    }
+    out
+}
+
+fn bounded_duration_ms(start_ms: Option<u64>, end_ms: u64) -> Option<u64> {
+    let start = start_ms?;
+    let delta = end_ms.checked_sub(start)?;
+    (MIN_DURATION_MS..=MAX_DURATION_MS)
+        .contains(&delta)
+        .then_some(delta)
+}
+
+#[derive(Deserialize)]
+struct LightEnvelope<'a> {
+    #[serde(default, borrow)]
+    uuid: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, rename = "parentUuid", borrow)]
+    parent_uuid: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    timestamp: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, rename = "type", borrow)]
+    record_type: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Clone, Debug)]
+struct UuidNode {
+    ts_ms: u64,
+    parent_uuid: Option<String>,
+    event_key: Option<String>,
+    is_user: bool,
+    request_start_ms: Option<u64>,
+}
+
+fn derive_event_key(
+    obj: &Value,
+    msg: &Value,
+    file_tag: &str,
+    current_ts: u64,
+    counts: Option<Counts>,
+) -> String {
+    let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+    let request_id = obj.get("requestId").and_then(Value::as_str).unwrap_or("");
+    let explicit_session = obj
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 254);
+    let session = explicit_session.unwrap_or(file_tag);
+    let line_uuid = obj
+        .get("uuid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let identity = if !msg_id.is_empty() && !request_id.is_empty() {
+        format!("{msg_id}\0{request_id}")
+    } else if !msg_id.is_empty() {
+        format!("{session}\0message\0{msg_id}")
+    } else if !request_id.is_empty() {
+        format!("{session}\0request\0{request_id}")
+    } else if let Some(uuid) = line_uuid {
+        format!("uuid\0{uuid}")
+    } else {
+        let c = counts.unwrap_or_default();
+        format!(
+            "weak\0{session}\0{current_ts}\0{}\0{}\0{}\0{}",
+            c.input, c.output, c.creation, c.read
+        )
+    };
+    hex_hash(identity.as_bytes())
+}
+
+fn has_same_event_ancestor(
+    uuid_nodes: &HashMap<String, UuidNode>,
+    start_uuid: &str,
+    current_event_key: &str,
+) -> bool {
+    let mut cursor = start_uuid;
+    let mut visited: HashSet<&str> = HashSet::new();
+    for _ in 0..32 {
+        if !visited.insert(cursor) {
+            return false;
+        }
+        let Some(node) = uuid_nodes.get(cursor) else {
+            return false;
+        };
+        if node.event_key.as_deref() == Some(current_event_key) {
+            return true;
+        }
+        if node.event_key.is_some() {
+            return false;
+        }
+        match node.parent_uuid.as_deref() {
+            Some(next) => cursor = next,
+            None => return false,
+        }
+    }
+    false
+}
+
+fn resolve_request_start_ms(
+    uuid_nodes: &HashMap<String, UuidNode>,
+    parent_uuid: Option<&str>,
+    current_event_key: &str,
+    current_ts_ms: u64,
+) -> Option<u64> {
+    let mut cursor = parent_uuid?;
+    let mut visited: HashSet<&str> = HashSet::new();
+    for _ in 0..32 {
+        if !visited.insert(cursor) {
+            return None;
+        }
+        let node = uuid_nodes.get(cursor)?;
+        if node.is_user {
+            // In multi-tool assistant turns, Claude Code can interleave one or more `user`
+            // tool_result (and progress) lines whose ancestor chain belongs to an earlier chunk
+            // of the SAME assistant event_key. Keep walking back past them to anchor on the true
+            // request start.
+            if let Some(ref next) = node.parent_uuid {
+                if has_same_event_ancestor(uuid_nodes, next.as_str(), current_event_key) {
+                    cursor = next.as_str();
+                    continue;
+                }
+            }
+            return (node.ts_ms < current_ts_ms).then_some(node.ts_ms);
+        }
+        if node.event_key.as_deref() == Some(current_event_key) {
+            if let Some(start) = node.request_start_ms {
+                return (start < current_ts_ms).then_some(start);
+            }
+            if let Some(ref next) = node.parent_uuid {
+                cursor = next.as_str();
+                continue;
+            }
+            return None;
+        }
+        if node.event_key.is_some() {
+            return (node.ts_ms < current_ts_ms).then_some(node.ts_ms);
+        }
+        if let Some(start) = node.request_start_ms {
+            return (start < current_ts_ms).then_some(start);
+        }
+        if let Some(ref next) = node.parent_uuid {
+            cursor = next.as_str();
+            continue;
+        }
+        return (node.ts_ms < current_ts_ms).then_some(node.ts_ms);
+    }
+    None
+}
+
+fn chain_needs_prefix_context(
+    uuid_nodes: &HashMap<String, UuidNode>,
+    parent_uuid: &str,
+    current_event_key: &str,
+) -> bool {
+    let mut cursor = parent_uuid;
+    let mut visited: HashSet<&str> = HashSet::new();
+    for _ in 0..32 {
+        if !visited.insert(cursor) {
+            return false;
+        }
+        let Some(node) = uuid_nodes.get(cursor) else {
+            return true;
+        };
+        if node.event_key.as_deref() == Some(current_event_key) {
+            if node.request_start_ms.is_some() {
+                return false;
+            }
+            match node.parent_uuid.as_deref() {
+                Some(next) => {
+                    cursor = next;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if node.event_key.is_some() {
+            return false;
+        }
+        if node.is_user {
+            // A post-offset `user` tool_result may bridge back to a pre-offset chunk of the same event.
+            match node.parent_uuid.as_deref() {
+                Some(next) => {
+                    cursor = next;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if node.request_start_ms.is_some() {
+            return false;
+        }
+        match node.parent_uuid.as_deref() {
+            Some(next) => cursor = next,
+            None => return false,
+        }
+    }
+    false
+}
+
+fn recover_prefix_context(
+    path: &Path,
+    start_offset: u64,
+    file_tag: &str,
+    uuid_nodes: &mut HashMap<String, UuidNode>,
+    event_tools: &mut HashMap<String, HashSet<String>>,
+) {
+    if start_offset == 0 {
+        return;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    let scan_start = start_offset.saturating_sub(MAX_EFFORT_RECOVERY_BYTES);
+    if file.seek(SeekFrom::Start(scan_start)).is_err() {
+        return;
+    }
+    let mut reader = BufReader::new(file);
+    if scan_start > 0 {
+        match bounded_line(&mut reader) {
+            Ok(Some((_, true))) => {}
+            _ => return,
+        }
+    }
+    let has_byte_seq = |haystack: &[u8], needle: &[u8]| {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    };
+    let mut line_seq: usize = 0;
+    loop {
+        line_seq = line_seq.saturating_add(1);
+        let pos = match reader.stream_position() {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        if pos >= start_offset {
+            break;
+        }
+        let (line, terminated) = match bounded_line(&mut reader) {
+            Ok(Some(v)) => v,
+            _ => break,
+        };
+        if !terminated {
+            break;
+        }
+        let end_pos = match reader.stream_position() {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        if end_pos > start_offset {
+            break;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if !has_byte_seq(&line, b"\"assistant\"") {
+            if let Ok(env) = serde_json::from_slice::<LightEnvelope>(&line) {
+                if let (Some(u), Some(ts_str)) = (env.uuid, env.timestamp) {
+                    if !u.is_empty() {
+                        if let Some(ts_ms) = parse_iso_epoch_ms(&ts_str) {
+                            let is_user = env.record_type.as_deref() == Some("user");
+                            let parent_uuid = env
+                                .parent_uuid
+                                .filter(|s| !s.is_empty())
+                                .map(std::borrow::Cow::into_owned);
+                            uuid_nodes.entry(u.into_owned()).or_insert(UuidNode {
+                                ts_ms,
+                                parent_uuid,
+                                event_key: None,
+                                is_user,
+                                request_start_ms: None,
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let Ok(obj) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let line_uuid = obj
+            .get("uuid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let line_parent = obj
+            .get("parentUuid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let line_ts_ms = obj
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_epoch_ms);
+        let record_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if record_type != "assistant" {
+            if let (Some(u), Some(ts_ms)) = (line_uuid, line_ts_ms) {
+                uuid_nodes.entry(u.to_string()).or_insert(UuidNode {
+                    ts_ms,
+                    parent_uuid: line_parent,
+                    event_key: None,
+                    is_user: record_type == "user",
+                    request_start_ms: None,
+                });
+            }
+            continue;
+        }
+        let Some(ts_ms) = line_ts_ms else {
+            continue;
+        };
+        let Some(msg) = obj.get("message") else {
+            if let Some(u) = line_uuid {
+                uuid_nodes.entry(u.to_string()).or_insert(UuidNode {
+                    ts_ms,
+                    parent_uuid: line_parent,
+                    event_key: None,
+                    is_user: false,
+                    request_start_ms: None,
+                });
+            }
+            continue;
+        };
+        let raw_model = msg.get("model").and_then(Value::as_str).unwrap_or("");
+        if raw_model.trim().eq_ignore_ascii_case("<synthetic>") {
+            if let Some(u) = line_uuid {
+                uuid_nodes.entry(u.to_string()).or_insert(UuidNode {
+                    ts_ms,
+                    parent_uuid: line_parent,
+                    event_key: None,
+                    is_user: false,
+                    request_start_ms: None,
+                });
+            }
+            continue;
+        }
+        let counts = msg.get("usage").and_then(Counts::from_usage);
+        let ev_key = derive_event_key(&obj, msg, file_tag, ts_ms / 1000, counts);
+        let tool_ids = extract_tool_use_ids(msg, line_seq);
+        if !tool_ids.is_empty() {
+            let set = event_tools.entry(ev_key.clone()).or_default();
+            for tid in tool_ids {
+                set.insert(tid);
+            }
+        }
+        if let Some(u) = line_uuid {
+            let start_ms =
+                resolve_request_start_ms(uuid_nodes, line_parent.as_deref(), &ev_key, ts_ms);
+            uuid_nodes.entry(u.to_string()).or_insert(UuidNode {
+                ts_ms,
+                parent_uuid: line_parent,
+                event_key: Some(ev_key),
+                is_user: false,
+                request_start_ms: start_ms,
+            });
+        }
+    }
 }
 
 fn recover_prefix_effort(path: &Path, start_offset: u64) -> String {
@@ -351,6 +925,7 @@ fn bounded_line(reader: &mut BufReader<File>) -> io::Result<Option<(Vec<u8>, boo
     }
 }
 
+#[cfg(test)]
 pub(super) fn parse_file(
     path: &Path,
     file_tag: &str,
@@ -362,6 +937,7 @@ pub(super) fn parse_file(
     Some((size, mtime, complete && offset == size))
 }
 
+#[cfg(test)]
 pub(super) fn parse_file_from(
     path: &Path,
     file_tag: &str,
@@ -374,6 +950,7 @@ pub(super) fn parse_file_from(
     Some((size, mtime, offset, complete))
 }
 
+#[cfg(test)]
 pub(super) fn parse_file_from_with_context(
     path: &Path,
     file_tag: &str,
@@ -382,6 +959,45 @@ pub(super) fn parse_file_from_with_context(
     start_offset: u64,
     initial_effort: &str,
 ) -> Option<(u64, u64, u64, bool, String)> {
+    let outcome = parse_file_core(
+        path,
+        file_tag,
+        events,
+        warnings,
+        start_offset,
+        initial_effort,
+        "main",
+    )?;
+    Some((
+        outcome.size,
+        outcome.mtime,
+        outcome.offset,
+        outcome.io_complete && !outcome.damaged,
+        outcome.last_effort,
+    ))
+}
+
+/// Result of one bounded incremental parse. `io_complete=false` means a read failed and the
+/// cursor must be retried; `damaged=true` means a terminated line was invalid or oversized,
+/// which is permanent for append-only logs and therefore still allows caching the cursor.
+pub(super) struct ParseOutcome {
+    pub size: u64,
+    pub mtime: u64,
+    pub offset: u64,
+    pub io_complete: bool,
+    pub damaged: bool,
+    pub last_effort: String,
+}
+
+fn parse_file_core(
+    path: &Path,
+    file_tag: &str,
+    events: &mut HashMap<String, Event>,
+    warnings: &mut Vec<String>,
+    start_offset: u64,
+    initial_effort: &str,
+    source_kind: &str,
+) -> Option<ParseOutcome> {
     let meta = match fs::symlink_metadata(path) {
         Ok(v) => v,
         Err(_) => {
@@ -423,9 +1039,16 @@ pub(super) fn parse_file_from_with_context(
     let mut complete_offset = start_offset;
     let mut weak = false;
     let mut complete = true;
+    let mut damaged = false;
     let mut last_effort = clean_effort_str(initial_effort);
     let session_roots = attribution::session_roots(path);
+    // Maps record uuid -> timestamp, parentUuid chain, and turn metadata for accurate duration recovery.
+    let mut uuid_nodes: HashMap<String, UuidNode> = HashMap::new();
+    let mut prefix_ctx_loaded = false;
+    let mut event_tools: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut line_seq: usize = 0;
     loop {
+        line_seq = line_seq.saturating_add(1);
         let (line, terminated) = match bounded_line(&mut reader) {
             Ok(Some(v)) => v,
             Ok(None) => break,
@@ -443,34 +1066,135 @@ pub(super) fn parse_file_from_with_context(
         complete_offset = reader.stream_position().ok()?;
         if line.is_empty() {
             warnings.push("invalid_records".into());
-            complete = false;
+            damaged = true;
+            continue;
+        }
+        let has_byte_seq = |haystack: &[u8], needle: &[u8]| {
+            haystack.windows(needle.len()).any(|w| w == needle)
+        };
+        if line.len() > 1024
+            && !has_byte_seq(&line, b"\"assistant\"")
+            && !has_byte_seq(&line, b"\"effort\"")
+            && !has_byte_seq(&line, b"\"effortLevel\"")
+            && !has_byte_seq(&line, b"\\u")
+        {
+            match serde_json::from_slice::<LightEnvelope>(&line) {
+                Ok(env) => {
+                    if let (Some(u), Some(ts_str)) = (env.uuid, env.timestamp) {
+                        if !u.is_empty() {
+                            if let Some(ts_ms) = parse_iso_epoch_ms(&ts_str) {
+                                let is_user = env.record_type.as_deref() == Some("user");
+                                let parent_uuid = env
+                                    .parent_uuid
+                                    .filter(|s| !s.is_empty())
+                                    .map(std::borrow::Cow::into_owned);
+                                uuid_nodes.insert(
+                                    u.into_owned(),
+                                    UuidNode {
+                                        ts_ms,
+                                        parent_uuid,
+                                        event_key: None,
+                                        is_user,
+                                        request_start_ms: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    warnings.push("invalid_records".into());
+                    damaged = true;
+                }
+            }
             continue;
         }
         let Ok(obj) = serde_json::from_slice::<Value>(&line) else {
             warnings.push("invalid_records".into());
-            complete = false;
+            damaged = true;
             continue;
         };
         let line_effort = clean_effort(&obj, obj.get("message").unwrap_or(&Value::Null));
         if !line_effort.is_empty() {
             last_effort = line_effort.clone();
         }
-        if obj.get("type").and_then(Value::as_str) != Some("assistant") {
-            continue;
-        }
-        let Some(current_ts) = obj
+        let line_uuid = obj
+            .get("uuid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let line_parent_uuid = obj
+            .get("parentUuid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let line_ts_ms = obj
             .get("timestamp")
             .and_then(Value::as_str)
-            .and_then(super::profile::parse_iso_epoch_sec)
-        else {
+            .and_then(parse_iso_epoch_ms);
+        let record_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if record_type != "assistant" {
+            if let (Some(u), Some(ts_ms)) = (line_uuid, line_ts_ms) {
+                uuid_nodes.insert(
+                    u.to_string(),
+                    UuidNode {
+                        ts_ms,
+                        parent_uuid: line_parent_uuid.map(str::to_string),
+                        event_key: None,
+                        is_user: record_type == "user",
+                        request_start_ms: None,
+                    },
+                );
+            }
+            continue;
+        }
+        let Some(current_ts_ms) = line_ts_ms else {
             warnings.push("invalid_records".into());
-            complete = false;
+            damaged = true;
             continue;
         };
+        let current_ts = current_ts_ms / 1000;
         let Some(msg) = obj.get("message") else {
+            if let Some(u) = line_uuid {
+                uuid_nodes.insert(
+                    u.to_string(),
+                    UuidNode {
+                        ts_ms: current_ts_ms,
+                        parent_uuid: line_parent_uuid.map(str::to_string),
+                        event_key: None,
+                        is_user: false,
+                        request_start_ms: None,
+                    },
+                );
+            }
             continue;
         };
-        let Some(counts) = msg.get("usage").and_then(Counts::from_usage) else {
+        let Some(usage_obj) = msg.get("usage") else {
+            if let Some(u) = line_uuid {
+                uuid_nodes.insert(
+                    u.to_string(),
+                    UuidNode {
+                        ts_ms: current_ts_ms,
+                        parent_uuid: line_parent_uuid.map(str::to_string),
+                        event_key: None,
+                        is_user: false,
+                        request_start_ms: None,
+                    },
+                );
+            }
+            continue;
+        };
+        let Some(counts) = Counts::from_usage(usage_obj) else {
+            if let Some(u) = line_uuid {
+                uuid_nodes.insert(
+                    u.to_string(),
+                    UuidNode {
+                        ts_ms: current_ts_ms,
+                        parent_uuid: line_parent_uuid.map(str::to_string),
+                        event_key: None,
+                        is_user: false,
+                        request_start_ms: None,
+                    },
+                );
+            }
             continue;
         };
         if current_ts == 0 {
@@ -479,6 +1203,18 @@ pub(super) fn parse_file_from_with_context(
         }
         let raw_model = msg.get("model").and_then(Value::as_str).unwrap_or("");
         if raw_model.trim().eq_ignore_ascii_case("<synthetic>") {
+            if let Some(u) = line_uuid {
+                uuid_nodes.insert(
+                    u.to_string(),
+                    UuidNode {
+                        ts_ms: current_ts_ms,
+                        parent_uuid: line_parent_uuid.map(str::to_string),
+                        event_key: None,
+                        is_user: false,
+                        request_start_ms: None,
+                    },
+                );
+            }
             continue;
         }
         let model = clean_model(&msg["model"]);
@@ -487,13 +1223,14 @@ pub(super) fn parse_file_from_with_context(
         } else {
             last_effort.clone()
         };
+        let stop_reason = clean_stop_reason(msg);
+        let speed = clean_speed(usage_obj);
         let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
         let request_id = obj.get("requestId").and_then(Value::as_str).unwrap_or("");
         let explicit_session = obj
             .get("sessionId")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty() && s.len() <= 254);
-        let session = explicit_session.unwrap_or(file_tag);
         let session_key = explicit_session.map(attribution::session_hash);
         let session_start = session_key
             .as_ref()
@@ -502,38 +1239,76 @@ pub(super) fn parse_file_from_with_context(
         let is_weak = msg_id.is_empty() || request_id.is_empty();
         weak |= is_weak;
         // Hash all identifiers at the boundary. The ledger never stores raw IDs, paths, or message bodies.
-        let identity = if !msg_id.is_empty() && !request_id.is_empty() {
-            format!("{msg_id}\0{request_id}")
-        } else if !msg_id.is_empty() {
-            format!("{session}\0message\0{msg_id}")
-        } else if !request_id.is_empty() {
-            format!("{session}\0request\0{request_id}")
-        } else if let Some(uuid) = obj
-            .get("uuid")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            format!("uuid\0{uuid}")
-        } else {
-            format!(
-                "weak\0{session}\0{current_ts}\0{}\0{}\0{}\0{}",
-                counts.input, counts.output, counts.creation, counts.read
-            )
-        };
-        let event_key = hex_hash(identity.as_bytes());
+        let event_key = derive_event_key(&obj, msg, file_tag, current_ts, Some(counts));
         let message_key = (!msg_id.is_empty()).then(|| hex_hash(msg_id.as_bytes()));
         let sidechain = obj
             .get("isSidechain")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+
+        // Resolve request start timestamp from parentUuid (with bounded prefix recovery on incremental scans,
+        // including when a post-offset bridge node like `<synthetic>`, `progress`, or `tool_result` points before `start_offset`).
+        if let Some(parent_u) = line_parent_uuid {
+            if start_offset > 0
+                && !prefix_ctx_loaded
+                && chain_needs_prefix_context(&uuid_nodes, parent_u, &event_key)
+            {
+                prefix_ctx_loaded = true;
+                recover_prefix_context(
+                    path,
+                    start_offset,
+                    file_tag,
+                    &mut uuid_nodes,
+                    &mut event_tools,
+                );
+            }
+        }
+        let request_start_ms =
+            resolve_request_start_ms(&uuid_nodes, line_parent_uuid, &event_key, current_ts_ms);
+        if let Some(u) = line_uuid {
+            let effective_start = request_start_ms
+                .or_else(|| events.get(&event_key).and_then(|e| e.request_start_ms));
+            uuid_nodes.insert(
+                u.to_string(),
+                UuidNode {
+                    ts_ms: current_ts_ms,
+                    parent_uuid: line_parent_uuid.map(str::to_string),
+                    event_key: Some(event_key.clone()),
+                    is_user: false,
+                    request_start_ms: effective_start,
+                },
+            );
+        }
+
+        let tool_ids = extract_tool_use_ids(msg, line_seq);
+        let tool_count = if !tool_ids.is_empty() {
+            let set = event_tools.entry(event_key.clone()).or_default();
+            for tid in tool_ids {
+                set.insert(tid);
+            }
+            set.len() as u32
+        } else {
+            event_tools
+                .get(&event_key)
+                .map(|s| s.len() as u32)
+                .unwrap_or(0)
+        };
+        let duration_ms = bounded_duration_ms(request_start_ms, current_ts_ms);
         let event = Event {
             event_key: event_key.clone(),
             message_key,
             session_key,
             session_start,
             ts: current_ts,
+            ts_ms: Some(current_ts_ms),
+            duration_ms,
+            request_start_ms,
             model,
             effort,
+            stop_reason,
+            tool_count,
+            speed,
+            source_kind: source_kind.to_string(),
             counts,
             account: None,
             weak: is_weak,
@@ -556,11 +1331,35 @@ pub(super) fn parse_file_from_with_context(
                 if event.ts > old.ts {
                     old.ts = event.ts;
                 }
+                old.ts_ms = match (old.ts_ms, event.ts_ms) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, None) | (None, a) => a,
+                };
+                old.request_start_ms = match (old.request_start_ms, event.request_start_ms) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let end_ms = old.ts_ms.unwrap_or_else(|| old.ts.saturating_mul(1000));
+                old.duration_ms = if old.request_start_ms.is_some() {
+                    bounded_duration_ms(old.request_start_ms, end_ms)
+                } else {
+                    old.duration_ms.or(event.duration_ms)
+                };
                 if old.model == "unknown" {
                     old.model = event.model.clone();
                 }
                 if old.effort.is_empty() && !event.effort.is_empty() {
                     old.effort = event.effort.clone();
+                }
+                if !event.stop_reason.is_empty() {
+                    old.stop_reason = event.stop_reason.clone();
+                }
+                old.tool_count = old.tool_count.max(event.tool_count);
+                if old.speed.is_empty() && !event.speed.is_empty() {
+                    old.speed = event.speed.clone();
+                }
+                if old.source_kind == "main" && event.source_kind != "main" {
+                    old.source_kind = event.source_kind.clone();
                 }
             })
             .or_insert(event);
@@ -568,7 +1367,14 @@ pub(super) fn parse_file_from_with_context(
     if weak {
         warnings.push("weak_ids".into());
     }
-    Some((meta.len(), modified, complete_offset, complete, last_effort))
+    Some(ParseOutcome {
+        size: meta.len(),
+        mtime: modified,
+        offset: complete_offset,
+        io_complete: complete,
+        damaged,
+        last_effort,
+    })
 }
 
 // At most 8 KiB of completed data is read to distinguish normal appends from
@@ -588,8 +1394,9 @@ fn scan_dir(
     depth: usize,
     events: &mut HashMap<String, Event>,
     warnings: &mut Vec<String>,
-    cache: &mut Vec<(String, u64, u64, u64, String, String, i64)>,
+    cache: &mut Vec<CursorUpdate>,
     known: &HashMap<String, FileCursor>,
+    source_kind: &str,
 ) {
     if depth > MAX_DEPTH {
         warnings.push("partial_scan".into());
@@ -609,12 +1416,18 @@ fn scan_dir(
             warnings.push("partial_scan".into());
             continue;
         };
-        if super::private::safe(&path).is_err() {
+        // Links and special files are rejected from metadata alone; the owner (SID) check
+        // below runs before any byte of a file is opened or a directory is traversed.
+        if crate::cleaner::linked(&meta) || (!meta.is_file() && !meta.is_dir()) {
             warnings.push("partial_scan".into());
             continue;
         }
         if meta.is_dir() {
-            scan_dir(&path, depth + 1, events, warnings, cache, known);
+            if super::private::safe(&path).is_err() {
+                warnings.push("partial_scan".into());
+                continue;
+            }
+            scan_dir(&path, depth + 1, events, warnings, cache, known, source_kind);
         } else if meta.is_file() && path.extension().is_some_and(|x| x == "jsonl") {
             let tag = hex_hash(path.to_string_lossy().as_bytes());
             let mtime = meta
@@ -622,21 +1435,30 @@ fn scan_dir(
                 .ok()
                 .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
                 .map(|v| v.as_nanos() as u64);
+            if let (Some(old), Some(mtime)) = (known.get(&tag), mtime) {
+                if old.parser_version >= USAGE_PARSER_VERSION
+                    && old.size == meta.len()
+                    && old.mtime == mtime
+                    && old.offset == meta.len()
+                    && !old.guard.is_empty()
+                {
+                    // Zero-open fast path: nothing is read from an unchanged file.
+                    if old.damaged {
+                        warnings.push("invalid_records".into());
+                    }
+                    continue;
+                }
+            }
+            if super::private::safe(&path).is_err() {
+                warnings.push("partial_scan".into());
+                continue;
+            }
             let old = known.get(&tag).filter(|old| {
                 old.offset <= meta.len()
                     && !old.guard.is_empty()
                     && cursor_guard(&path, old.offset).ok().as_ref() == Some(&old.guard)
             });
-            if let (Some(old), Some(mtime)) = (old, mtime) {
-                if old.parser_version >= USAGE_PARSER_VERSION
-                    && old.size == meta.len()
-                    && old.mtime == mtime
-                    && old.offset == meta.len()
-                {
-                    continue;
-                }
-            }
-            let (start_offset, initial_effort) = match (old, mtime) {
+            let (start_offset, initial_effort, inherited_damage) = match (old, mtime) {
                 (Some(old), Some(mtime))
                     if old.parser_version >= USAGE_PARSER_VERSION
                         && (meta.len() > old.size
@@ -650,31 +1472,39 @@ fn scan_dir(
                     } else {
                         String::new()
                     };
-                    (offset, effort)
+                    if old.damaged {
+                        warnings.push("invalid_records".into());
+                    }
+                    (offset, effort, old.damaged)
                 }
-                _ => (0, String::new()),
+                _ => (0, String::new(), false),
             };
-            if let Some((len, mtime, offset, complete, last_effort)) = parse_file_from_with_context(
+            if let Some(outcome) = parse_file_core(
                 &path,
                 &tag,
                 events,
                 warnings,
                 start_offset,
                 &initial_effort,
+                source_kind,
             ) {
-                if !complete {
+                // Read failures retry from the old cursor. Invalid or oversized terminated
+                // lines are permanent in an append-only log, so their cursor is cached with a
+                // damage flag instead of re-parsing the whole file on every scan.
+                if !outcome.io_complete {
                     continue;
                 }
-                match cursor_guard(&path, offset) {
-                    Ok(guard) => cache.push((
-                        tag,
-                        len,
-                        mtime,
-                        offset,
+                match cursor_guard(&path, outcome.offset) {
+                    Ok(guard) => cache.push(CursorUpdate {
+                        key: tag,
+                        size: outcome.size,
+                        mtime: outcome.mtime,
+                        offset: outcome.offset,
                         guard,
-                        last_effort,
-                        USAGE_PARSER_VERSION,
-                    )),
+                        effort: outcome.last_effort,
+                        parser_version: USAGE_PARSER_VERSION,
+                        damaged: inherited_damage || outcome.damaged,
+                    }),
                     Err(_) => warnings.push("partial_scan".into()),
                 }
             }
@@ -682,7 +1512,169 @@ fn scan_dir(
     }
 }
 
+/// Incrementally ingest `~/.claude/projects` and non-drifted `cli-slots/<record_id>/projects`
+/// into the ledger. Shared by the statistics page, request logs, HUD tick and pre-switch collection;
+/// aggregation is left to the caller.
+fn ingest_projects(
+    conn: &Connection,
+    vault: &Path,
+    home: &Path,
+    clock: u64,
+    warnings: &mut Vec<String>,
+) {
+    ensure_tracking_start(conn, vault, home);
+    attribution::observe(conn, vault, home, clock);
+    mark_external_gap(conn, vault, home);
+    let known = load_cursors(conn);
+    let mut events = HashMap::new();
+    let mut cache = Vec::new();
+    let projects = home.join(".claude").join("projects");
+    if let Ok(meta) = fs::symlink_metadata(&projects) {
+        if meta.is_dir() && !crate::cleaner::linked(&meta) && private::safe(&projects).is_ok() {
+            scan_dir(
+                &projects,
+                0,
+                &mut events,
+                warnings,
+                &mut cache,
+                &known,
+                "main",
+            );
+        }
+    }
+    attribution::observe(conn, vault, home, clock);
+    mark_external_gap(conn, vault, home);
+    let boundaries = load_boundaries(conn);
+    if persist_scan(conn, events, boundaries.as_slice(), &cache).is_err() {
+        warnings.push("partial_scan".into());
+    }
+    ingest_live_slots(conn, vault, &known, warnings);
+}
+
+fn ingest_live_slots(
+    conn: &Connection,
+    vault: &Path,
+    known: &HashMap<String, FileCursor>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(slots_root) = vault.parent().map(|app_dir| app_dir.join("cli-slots")) else {
+        return;
+    };
+    let Ok(root_meta) = fs::symlink_metadata(&slots_root) else {
+        return;
+    };
+    if !root_meta.is_dir() || crate::cleaner::linked(&root_meta) || private::safe(&slots_root).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&slots_root) else {
+        return;
+    };
+    let Ok(id_db) = identity_db_readonly(vault) else {
+        return;
+    };
+    let mut owner_by_record = HashMap::new();
+    if let Ok(mut stmt) = id_db.prepare(
+        "SELECT id, account_key FROM identities WHERE empty=0 AND account_key IS NOT NULL AND account_key!=''",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            owner_by_record.extend(rows.flatten());
+        }
+    }
+    if owner_by_record.is_empty() {
+        return;
+    }
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else {
+            continue;
+        };
+        if !super::valid_id(id) {
+            continue;
+        }
+        let Some(acct_key) = owner_by_record.get(id) else {
+            continue;
+        };
+        let slot_dir = entry.path();
+        let Ok(slot_meta) = fs::symlink_metadata(&slot_dir) else {
+            continue;
+        };
+        if !slot_meta.is_dir()
+            || crate::cleaner::linked(&slot_meta)
+            || private::safe(&slot_dir).is_err()
+            || slot_dir.join(".slot-drifted").exists()
+        {
+            continue;
+        }
+        let slot_projects = slot_dir.join("projects");
+        let Ok(proj_meta) = fs::symlink_metadata(&slot_projects) else {
+            continue;
+        };
+        if !proj_meta.is_dir()
+            || crate::cleaner::linked(&proj_meta)
+            || private::safe(&slot_projects).is_err()
+        {
+            continue;
+        }
+        let mut slot_events = HashMap::new();
+        let mut slot_cache = Vec::new();
+        scan_dir(
+            &slot_projects,
+            0,
+            &mut slot_events,
+            warnings,
+            &mut slot_cache,
+            known,
+            "slot",
+        );
+        if slot_events.is_empty() && slot_cache.is_empty() {
+            continue;
+        }
+        if persist_scan_with_resolver(conn, slot_events, &slot_cache, false, |_, _| {
+            Some(acct_key.clone())
+        })
+        .is_err()
+        {
+            warnings.push("partial_scan".into());
+        }
+    }
+}
+
+/// Ledger paths whose schema/migrations/ACL were completed by this process. Later opens
+/// skip the repeated DDL, `PRAGMA table_info` probes and DACL rewrite (still re-validating
+/// that the file is a private, owned, non-link file).
+static LEDGER_READY: std::sync::Mutex<Option<HashSet<std::path::PathBuf>>> =
+    std::sync::Mutex::new(None);
+
 pub(super) fn open_ledger(path: &Path) -> Result<Connection, String> {
+    let ready = path.exists()
+        && LEDGER_READY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|set| set.contains(path));
+    if ready {
+        private::parents(path.parent().ok_or("usage ledger path invalid")?)?;
+        private::safe(path)?;
+        let conn = Connection::open(path).map_err(|_| "usage ledger cannot be opened")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "usage ledger busy")?;
+        conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")
+            .map_err(|_| "usage ledger schema unavailable")?;
+        attribution::freeze_legacy_fallback(&conn)?;
+        return Ok(conn);
+    }
+    let conn = open_ledger_full(path)?;
+    LEDGER_READY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(path.to_path_buf());
+    Ok(conn)
+}
+
+fn open_ledger_full(path: &Path) -> Result<Connection, String> {
     private::directory(path.parent().ok_or("usage ledger path invalid")?)?;
     if !path.exists() {
         private::create(path)
@@ -760,45 +1752,41 @@ pub(super) fn open_ledger(path: &Path) -> Result<Connection, String> {
         )
         .map_err(|_| "usage ledger migration failed")?;
     }
-    let has_message: bool = conn
-        .prepare("PRAGMA table_info(events)")
-        .ok()
+    let has_damaged: bool = conn
+        .prepare("PRAGMA table_info(files)")
         .and_then(|mut q| {
-            q.query_map([], |r| r.get::<_, String>(1))
-                .ok()
-                .map(|rows| rows.flatten().any(|n| n == "message_key"))
+            let rows = q.query_map([], |r| r.get::<_, String>(1))?;
+            Ok(rows.flatten().any(|name| name == "damaged"))
         })
-        .unwrap_or(false);
-    if !has_message {
+        .map_err(|_| "usage ledger schema unavailable")?;
+    if !has_damaged {
+        // Cursors that previously could not be cached because of a permanent invalid line
+        // are simply absent; they are cached with this flag on the next scan.
+        conn.execute(
+            "ALTER TABLE files ADD COLUMN damaged INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|_| "usage ledger migration failed")?;
+    }
+    let event_cols: HashSet<String> = conn
+        .prepare("PRAGMA table_info(events)")
+        .and_then(|mut q| {
+            let rows = q.query_map([], |r| r.get::<_, String>(1))?;
+            Ok(rows.flatten().collect())
+        })
+        .map_err(|_| "usage ledger schema unavailable")?;
+    if !event_cols.contains("message_key") {
         conn.execute("ALTER TABLE events ADD COLUMN message_key TEXT", [])
             .map_err(|_| "usage ledger migration failed")?;
     }
-    let has_sidechain: bool = conn
-        .prepare("PRAGMA table_info(events)")
-        .ok()
-        .and_then(|mut q| {
-            q.query_map([], |r| r.get::<_, String>(1))
-                .ok()
-                .map(|rows| rows.flatten().any(|n| n == "sidechain"))
-        })
-        .unwrap_or(false);
-    if !has_sidechain {
+    if !event_cols.contains("sidechain") {
         conn.execute(
             "ALTER TABLE events ADD COLUMN sidechain INTEGER NOT NULL DEFAULT 0",
             [],
         )
         .map_err(|_| "usage ledger migration failed")?;
     }
-    let has_effort: bool = conn
-        .prepare("PRAGMA table_info(events)")
-        .ok()
-        .and_then(|mut q| {
-            q.query_map([], |r| r.get::<_, String>(1))
-                .ok()
-                .map(|rows| rows.flatten().any(|n| n == "effort"))
-        })
-        .unwrap_or(false);
-    if !has_effort {
+    if !event_cols.contains("effort") {
         conn.execute(
             "ALTER TABLE events ADD COLUMN effort TEXT NOT NULL DEFAULT ''",
             [],
@@ -807,8 +1795,63 @@ pub(super) fn open_ledger(path: &Path) -> Result<Connection, String> {
         conn.execute("UPDATE files SET guard=''", [])
             .map_err(|_| "usage ledger migration failed")?;
     }
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS events_timestamp ON events(ts); CREATE INDEX IF NOT EXISTS events_message ON events(message_key,sidechain);")
+    if !event_cols.contains("ts_ms") {
+        conn.execute("ALTER TABLE events ADD COLUMN ts_ms INTEGER", [])
+            .map_err(|_| "usage ledger migration failed")?;
+    }
+    if !event_cols.contains("duration_ms") {
+        conn.execute("ALTER TABLE events ADD COLUMN duration_ms INTEGER", [])
+            .map_err(|_| "usage ledger migration failed")?;
+    }
+    if !event_cols.contains("stop_reason") {
+        conn.execute(
+            "ALTER TABLE events ADD COLUMN stop_reason TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|_| "usage ledger migration failed")?;
+    }
+    if !event_cols.contains("tool_count") {
+        conn.execute(
+            "ALTER TABLE events ADD COLUMN tool_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|_| "usage ledger migration failed")?;
+    }
+    if !event_cols.contains("speed") {
+        conn.execute(
+            "ALTER TABLE events ADD COLUMN speed TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|_| "usage ledger migration failed")?;
+    }
+    if !event_cols.contains("source_kind") {
+        conn.execute(
+            "ALTER TABLE events ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'main'",
+            [],
+        )
+        .map_err(|_| "usage ledger migration failed")?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS events_timestamp ON events(ts); CREATE INDEX IF NOT EXISTS events_message ON events(message_key,sidechain); CREATE INDEX IF NOT EXISTS events_account ON events(account_key); CREATE INDEX IF NOT EXISTS events_ts_desc ON events(ts DESC, ts_ms DESC);")
         .map_err(|_| "usage ledger index unavailable")?;
+    let repaired_v5: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key='duration_outlier_repaired_v5')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !repaired_v5 {
+        // Clear physically impossible legacy duration_ms (>2000 tok/s caused by interleaved
+        // multi-tool chunks exceeding the old 10min cap) so parser v5 repopulates true latency.
+        let _ = conn.execute(
+            "UPDATE events SET duration_ms=NULL WHERE duration_ms IS NOT NULL AND (duration_ms <= 0 OR (output > 0 AND (CAST(output AS REAL) * 1000.0 / CAST(duration_ms AS REAL)) > 2000.0))",
+            [],
+        );
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO meta(key,value) VALUES('duration_outlier_repaired_v5','1')",
+            [],
+        );
+    }
     attribution::migrate(&conn)?;
     Ok(conn)
 }
@@ -878,11 +1921,13 @@ fn identity_db_readonly(vault: &Path) -> Result<Connection, String> {
     let path = vault.join("identities.sqlite");
     private::parents(vault)?;
     private::safe(&path)?;
-    Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         &path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|_| "identity index unavailable".into())
+    .map_err(|_| String::from("identity index unavailable"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2500));
+    Ok(conn)
 }
 pub(crate) fn live_account_key(vault: &Path, home: &Path) -> Option<String> {
     let key_path = vault.join("key.bin");
@@ -914,42 +1959,49 @@ fn mark_external_gap(conn: &Connection, vault: &Path, home: &Path) {
     let Some((latest_at, Some(previous))) = latest else {
         return;
     };
-    let active = identity_db_readonly(vault).ok().and_then(|db| {
-        db.query_row("SELECT value FROM state WHERE key='active'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()
-        .ok()
-        .flatten()
-    });
+    let identity_db = if vault.join("identities.sqlite").exists() {
+        let Ok(db) = identity_db_readonly(vault) else {
+            return;
+        };
+        Some(db)
+    } else {
+        None
+    };
+    let active = if let Some(db) = identity_db.as_ref() {
+        let Ok(active_row) = db
+            .query_row("SELECT value FROM state WHERE key='active'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+        else {
+            return;
+        };
+        active_row
+    } else {
+        None
+    };
     let actual = live_account_key(vault, home);
-    let valid = if let (Some(key), Some(id)) = (actual.as_ref(), active.as_ref()) {
-        identity_db_readonly(vault).ok().and_then(|db| {
-            db.query_row(
+    let valid = if let (Some(key), Some(id), Some(db)) =
+        (actual.as_ref(), active.as_ref(), identity_db.as_ref())
+    {
+        let Ok(found_row) = db
+            .query_row(
                 "SELECT id FROM identities WHERE account_key=?1 AND empty=0",
                 [key],
                 |r| r.get::<_, String>(0),
             )
             .optional()
-            .ok()
-            .flatten()
-            .filter(|found| found == id)
-            .map(|_| key.clone())
-        })
+        else {
+            return;
+        };
+        found_row.filter(|found| found == id).map(|_| key.clone())
     } else {
         None
     };
     if valid.as_deref() == Some(previous.as_str()) {
         return;
     }
-    let cutoff = conn
-        .query_row("SELECT value FROM meta WHERE key='last_scan'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse::<u64>().ok())
+    let cutoff = effective_last_scan(conn)
         .or_else(|| {
             conn.query_row(
                 "SELECT value FROM meta WHERE key='tracking_since'",
@@ -972,24 +2024,52 @@ pub(super) fn persist_scan(
     conn: &Connection,
     events: HashMap<String, Event>,
     boundaries: &[(u64, Option<String>)],
-    cache: &[(String, u64, u64, u64, String, String, i64)],
+    cache: &[CursorUpdate],
 ) -> Result<(), String> {
+    let mut bounds = boundaries.to_vec();
+    bounds.sort_by_key(|b| b.0);
+    persist_scan_with_resolver(conn, events, cache, true, |tx, e| {
+        // Last boundary at or before the event (same as a reverse linear search).
+        let index = bounds.partition_point(|(ts, _)| *ts <= e.ts);
+        let mut owner = index
+            .checked_sub(1)
+            .and_then(|i| bounds[i].1.clone());
+        if owner.is_none() {
+            owner = attribution::session_owner(tx, e);
+        }
+        owner
+    })
+}
+
+fn persist_scan_with_resolver(
+    conn: &Connection,
+    events: HashMap<String, Event>,
+    cache: &[CursorUpdate],
+    update_last_scan: bool,
+    mut resolve_owner: impl FnMut(&Connection, &Event) -> Option<String>,
+) -> Result<(), String> {
+    let scanned_at = now();
+    if events.is_empty() && cache.is_empty() {
+        // Nothing new: avoid a durable (fsync) commit on every HUD tick or page refresh.
+        // The in-process marker keeps gap cutoffs exact; the durable value is refreshed
+        // at a bounded cadence so a restart only ever moves the cutoff earlier.
+        if update_last_scan {
+            remember_scan(conn, scanned_at);
+            let stale = persisted_last_scan(conn)
+                .is_none_or(|at| scanned_at.saturating_sub(at) >= LAST_SCAN_PERSIST_SECS);
+            if stale {
+                conn.execute("INSERT INTO meta(key,value) VALUES('last_scan',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[scanned_at.to_string()]).map_err(|_|"usage scan timestamp write failed")?;
+            }
+        }
+        return Ok(());
+    }
     let tx = conn
         .unchecked_transaction()
         .map_err(|_| "usage ledger write failed")?;
     let mut sorted: Vec<_> = events.into_values().collect();
     sorted.sort_by_key(|e| e.ts);
-    let mut bounds = boundaries.to_vec();
-    bounds.sort_by_key(|b| b.0);
     for mut e in sorted {
-        e.account = bounds
-            .iter()
-            .rev()
-            .find(|(ts, _)| *ts <= e.ts)
-            .and_then(|(_, a)| a.clone());
-        if e.account.is_none() {
-            e.account = attribution::session_owner(&tx, &e);
-        }
+        e.account = resolve_owner(&tx, &e);
         if let Some(message_key) = e.message_key.as_ref() {
             let parent_exists: bool = tx
                 .query_row(
@@ -1009,25 +2089,37 @@ pub(super) fn persist_scan(
                 .map_err(|_| "usage replay cleanup failed")?;
             }
         }
-        tx.execute("INSERT INTO events(event_key,message_key,session_key,ts,model,effort,input,output,creation,cache_read,reasoning,account_key,weak,sidechain) VALUES(?1,?2,?14,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(event_key) DO UPDATE SET ts=MAX(events.ts,excluded.ts),session_key=COALESCE(events.session_key,excluded.session_key),input=MAX(events.input,excluded.input),output=MAX(events.output,excluded.output),creation=MAX(events.creation,excluded.creation),cache_read=MAX(events.cache_read,excluded.cache_read),reasoning=CASE WHEN events.reasoning IS NULL THEN excluded.reasoning WHEN excluded.reasoning IS NULL THEN events.reasoning ELSE MAX(events.reasoning,excluded.reasoning) END,model=CASE WHEN events.model='unknown' THEN excluded.model ELSE events.model END,effort=CASE WHEN excluded.effort!='' THEN excluded.effort ELSE events.effort END,weak=MIN(events.weak,excluded.weak)",params![e.event_key,e.message_key,e.ts as i64,e.model,e.effort,e.counts.input as i64,e.counts.output as i64,e.counts.creation as i64,e.counts.read as i64,e.counts.reasoning.map(|x|x as i64),e.account,e.weak as i64,e.sidechain as i64,e.session_key]).map_err(|_|"usage event write failed")?;
+        let src_kind = if e.source_kind.is_empty() {
+            "main"
+        } else {
+            e.source_kind.as_str()
+        };
+        tx.execute("INSERT INTO events(event_key,message_key,session_key,ts,ts_ms,duration_ms,model,effort,stop_reason,tool_count,speed,source_kind,input,output,creation,cache_read,reasoning,account_key,weak,sidechain) VALUES(?1,?2,?14,?3,?15,?16,?4,?5,?17,?18,?19,?20,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(event_key) DO UPDATE SET ts=MAX(events.ts,excluded.ts),ts_ms=CASE WHEN events.ts_ms IS NULL THEN excluded.ts_ms WHEN excluded.ts_ms IS NULL THEN events.ts_ms ELSE MAX(events.ts_ms,excluded.ts_ms) END,duration_ms=CASE WHEN events.duration_ms IS NULL THEN excluded.duration_ms WHEN excluded.duration_ms IS NULL THEN events.duration_ms ELSE MAX(events.duration_ms,excluded.duration_ms) END,session_key=COALESCE(events.session_key,excluded.session_key),input=MAX(events.input,excluded.input),output=MAX(events.output,excluded.output),creation=MAX(events.creation,excluded.creation),cache_read=MAX(events.cache_read,excluded.cache_read),reasoning=CASE WHEN events.reasoning IS NULL THEN excluded.reasoning WHEN excluded.reasoning IS NULL THEN events.reasoning ELSE MAX(events.reasoning,excluded.reasoning) END,model=CASE WHEN events.model='unknown' THEN excluded.model ELSE events.model END,effort=CASE WHEN excluded.effort!='' THEN excluded.effort ELSE events.effort END,stop_reason=CASE WHEN excluded.stop_reason!='' THEN excluded.stop_reason ELSE events.stop_reason END,tool_count=MAX(events.tool_count,excluded.tool_count),speed=CASE WHEN excluded.speed!='' THEN excluded.speed ELSE events.speed END,source_kind=CASE WHEN excluded.source_kind!='main' THEN excluded.source_kind ELSE events.source_kind END,weak=MIN(events.weak,excluded.weak)",params![e.event_key,e.message_key,e.ts as i64,e.model,e.effort,e.counts.input as i64,e.counts.output as i64,e.counts.creation as i64,e.counts.read as i64,e.counts.reasoning.map(|x|x as i64),e.account,e.weak as i64,e.sidechain as i64,e.session_key,e.ts_ms.map(|x|x as i64),e.duration_ms.map(|x|x as i64),e.stop_reason,e.tool_count as i64,e.speed,src_kind]).map_err(|_|"usage event write failed")?;
     }
-    for (key, size, mtime, offset, guard, effort, parser_version) in cache {
+    for update in cache {
         tx.execute(
-            "INSERT INTO files(file_key,size,mtime,offset,guard,effort,parser_version) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(file_key) DO UPDATE SET size=excluded.size,mtime=excluded.mtime,offset=excluded.offset,guard=excluded.guard,effort=excluded.effort,parser_version=excluded.parser_version",
+            "INSERT INTO files(file_key,size,mtime,offset,guard,effort,parser_version,damaged) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(file_key) DO UPDATE SET size=excluded.size,mtime=excluded.mtime,offset=excluded.offset,guard=excluded.guard,effort=excluded.effort,parser_version=excluded.parser_version,damaged=excluded.damaged",
             params![
-                key,
-                *size as i64,
-                *mtime as i64,
-                *offset as i64,
-                guard,
-                effort,
-                *parser_version,
+                update.key,
+                update.size as i64,
+                update.mtime as i64,
+                update.offset as i64,
+                update.guard,
+                update.effort,
+                update.parser_version,
+                update.damaged as i64,
             ],
         )
         .map_err(|_| "usage cache write failed")?;
     }
-    tx.execute("INSERT INTO meta(key,value) VALUES('last_scan',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[now().to_string()]).map_err(|_|"usage scan timestamp write failed")?;
-    tx.commit().map_err(|_| "usage ledger commit failed".into())
+    if update_last_scan {
+        tx.execute("INSERT INTO meta(key,value) VALUES('last_scan',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[scanned_at.to_string()]).map_err(|_|"usage scan timestamp write failed")?;
+    }
+    tx.commit().map_err(|_| "usage ledger commit failed")?;
+    if update_last_scan {
+        remember_scan(conn, scanned_at);
+    }
+    Ok(())
 }
 
 fn offset_start(period: &str, now_sec: u64, offset: i32) -> Result<Option<u64>, String> {
@@ -1256,23 +2348,23 @@ pub(crate) fn monitor_usage(
         return Ok(None);
     };
     let conn = open_ledger(&vault.join("usage.sqlite"))?;
-    attribution::observe(&conn, vault, home, clock);
-    let scanned = conn
-        .query_row("SELECT value FROM meta WHERE key='last_scan'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    if clock.saturating_sub(scanned) >= 5 {
-        // This path uses the same complete-line cursors as the statistics page.
-        // The three-second HUD tick only queries SQLite between shared scans.
-        read_at_with_timezone_now(vault, home, "today", None, 0, None, None, clock)?;
-    }
-    if live_account_key(vault, home).as_deref() != Some(owner.as_str()) {
+    let observed = attribution::observe(&conn, vault, home, clock);
+    if observed.as_deref() != Some(owner.as_str()) {
         return Ok(None);
+    }
+    let scanned = effective_last_scan(&conn).unwrap_or(0);
+    if monitor_scan_due(clock, scanned) {
+        // Same complete-line cursors as the statistics page, but ingestion only: the HUD
+        // never pays for a full-history aggregation or identity catalog join.
+        let mut warnings = Vec::new();
+        ingest_projects(&conn, vault, home, clock, &mut warnings);
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO meta(key,value) VALUES('tracking_since',?1)",
+            [now().to_string()],
+        );
+        if live_account_key(vault, home).as_deref() != Some(owner.as_str()) {
+            return Ok(None);
+        }
     }
     let mut totals = UsageTotals::default();
     let mut recent_tokens = 0u64;
@@ -1354,45 +2446,49 @@ pub(crate) fn collect_before_switch(vault: &Path, home: &Path, _account_key: Opt
     let Ok(conn) = open_ledger(&ledger_path) else {
         return;
     };
-    ensure_tracking_start(&conn, vault, home);
-    attribution::observe(&conn, vault, home, now());
-    mark_external_gap(&conn, vault, home);
-    let mut known = HashMap::new();
-    if let Ok(mut q) = conn.prepare(
-        "SELECT file_key,size,mtime,offset,guard,COALESCE(effort,''),COALESCE(parser_version,0) FROM files",
-    ) {
-        if let Ok(rows) = q.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                FileCursor {
-                    size: r.get::<_, i64>(1)?.max(0) as u64,
-                    mtime: r.get::<_, i64>(2)?.max(0) as u64,
-                    offset: r.get::<_, i64>(3)?.max(0) as u64,
-                    guard: r.get::<_, String>(4)?,
-                    effort: r.get::<_, String>(5)?,
-                    parser_version: r.get::<_, i64>(6)?,
-                },
-            ))
-        }) {
-            known.extend(rows.flatten());
-        }
+    let mut warnings = Vec::new();
+    ingest_projects(&conn, vault, home, now(), &mut warnings);
+}
+
+pub(crate) fn collect_slot_usage(vault: &Path, slot_dir: &Path, account_key: &str) -> usize {
+    if account_key.is_empty() {
+        return 0;
     }
+    let _guard = USAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let projects = slot_dir.join("projects");
+    let Ok(meta) = fs::symlink_metadata(&projects) else {
+        return 0;
+    };
+    if !meta.is_dir() || crate::cleaner::linked(&meta) || private::safe(&projects).is_err() {
+        return 0;
+    }
+    let ledger_path = vault.join("usage.sqlite");
+    let Ok(conn) = open_ledger(&ledger_path) else {
+        return 0;
+    };
     let mut events = HashMap::new();
     let mut warnings = Vec::new();
     let mut cache = Vec::new();
-    scan_dir(&projects, 0, &mut events, &mut warnings, &mut cache, &known);
-    let mut boundaries = Vec::new();
-    if let Ok(mut q) = conn.prepare("SELECT ts,account_key FROM boundaries ORDER BY ts") {
-        if let Ok(rows) = q.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?.max(0) as u64,
-                r.get::<_, Option<String>>(1)?,
-            ))
-        }) {
-            boundaries.extend(rows.flatten());
-        }
+    let known = load_cursors(&conn);
+    scan_dir(
+        &projects,
+        0,
+        &mut events,
+        &mut warnings,
+        &mut cache,
+        &known,
+        "slot",
+    );
+    let event_count = events.len();
+    if persist_scan_with_resolver(&conn, events, &cache, false, |_, _| {
+        Some(account_key.to_string())
+    })
+    .is_ok()
+    {
+        event_count
+    } else {
+        0
     }
-    let _ = persist_scan(&conn, events, &boundaries, &cache);
 }
 
 pub(crate) fn commit_switch_boundary(vault: &Path, home: &Path, account_key: Option<&str>) {
@@ -1467,7 +2563,14 @@ pub(crate) fn commit_switch_boundary(vault: &Path, home: &Path, account_key: Opt
 }
 
 pub(crate) fn observe_current(vault: &Path, home: &Path) {
-    let _guard = USAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Identity reads must never queue behind a long usage scan. Every holder of the
+    // usage lock that ingests logs observes the live login itself, so a busy lock can
+    // safely skip this opportunistic observation; the next read repeats it.
+    let _guard = match USAGE_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
     if let Ok(conn) = open_ledger(&vault.join("usage.sqlite")) {
         attribution::observe(&conn, vault, home, now());
         mark_external_gap(&conn, vault, home);
@@ -1636,6 +2739,59 @@ pub(crate) fn clear_fallback_account_id(vault: &Path) -> Result<UsageAttribution
     read_attribution_config(vault)
 }
 
+fn count_unassigned_events(conn: &Connection, is_known: impl Fn(&str) -> bool) -> (u64, u64) {
+    let mut unassigned_requests = 0u64;
+    let mut unassigned_tokens = 0u64;
+    if let Ok(mut q) = conn.prepare(
+        "SELECT COALESCE(account_key,''), COUNT(*), COALESCE(SUM(input + output + creation + cache_read), 0) FROM events GROUP BY 1",
+    ) {
+        if let Ok(rows) = q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        }) {
+            for (owner, count, tokens) in rows.flatten() {
+                if owner.is_empty() || !is_known(&owner) {
+                    unassigned_requests = unassigned_requests.saturating_add(count);
+                    unassigned_tokens = unassigned_tokens.saturating_add(tokens);
+                }
+            }
+        }
+    }
+    (unassigned_requests, unassigned_tokens)
+}
+
+fn build_usage_models(
+    models: BTreeMap<String, UsageTotals>,
+    mut model_efforts: BTreeMap<String, BTreeMap<String, UsageTotals>>,
+) -> Vec<UsageModel> {
+    models
+        .into_iter()
+        .map(|(model, totals)| {
+            let mut efforts: Vec<UsageEffort> = model_efforts
+                .remove(&model)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(effort, totals)| UsageEffort { effort, totals })
+                .collect();
+            efforts.sort_by(|a, b| {
+                b.totals
+                    .total_tokens
+                    .cmp(&a.totals.total_tokens)
+                    .then_with(|| effort_rank(&a.effort).cmp(&effort_rank(&b.effort)))
+                    .then_with(|| a.effort.cmp(&b.effort))
+            });
+            UsageModel {
+                model,
+                totals,
+                efforts,
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn read_attribution_config(vault: &Path) -> Result<UsageAttributionConfig, String> {
     let ledger_path = vault.join("usage.sqlite");
     let conn = open_ledger(&ledger_path)?;
@@ -1688,33 +2844,8 @@ pub(crate) fn read_attribution_config(vault: &Path) -> Result<UsageAttributionCo
         }
     }
 
-    let mut unassigned_requests = 0u64;
-    let mut unassigned_tokens = 0u64;
-    if let Ok(mut q) =
-        conn.prepare("SELECT COALESCE(account_key,''),input,output,creation,cache_read FROM events")
-    {
-        if let Ok(rows) = q.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?.max(0) as u64,
-                r.get::<_, i64>(2)?.max(0) as u64,
-                r.get::<_, i64>(3)?.max(0) as u64,
-                r.get::<_, i64>(4)?.max(0) as u64,
-            ))
-        }) {
-            for row in rows.flatten() {
-                let (owner, i, o, c, r) = row;
-                if owner.is_empty() || !known_keys.contains(&owner) {
-                    unassigned_requests = unassigned_requests.saturating_add(1);
-                    unassigned_tokens = unassigned_tokens
-                        .saturating_add(i)
-                        .saturating_add(o)
-                        .saturating_add(c)
-                        .saturating_add(r);
-                }
-            }
-        }
-    }
+    let (unassigned_requests, unassigned_tokens) =
+        count_unassigned_events(&conn, |owner| known_keys.contains(owner));
 
     Ok(UsageAttributionConfig {
         fallback_account_id: effective_fallback_id,
@@ -1725,6 +2856,7 @@ pub(crate) fn read_attribution_config(vault: &Path) -> Result<UsageAttributionCo
     })
 }
 
+#[cfg(test)]
 pub(super) fn read_at(
     vault: &Path,
     home: &Path,
@@ -1735,6 +2867,7 @@ pub(super) fn read_at(
     read_at_with_fallback(vault, home, period, account_id, offset, None)
 }
 
+#[cfg(test)]
 pub(super) fn read_at_with_fallback(
     vault: &Path,
     home: &Path,
@@ -1787,53 +2920,139 @@ pub(super) fn read_at_with_timezone_now(
     let ledger_path = vault.join("usage.sqlite");
     let mut warnings = Vec::new();
     let conn = open_ledger(&ledger_path)?;
-    ensure_tracking_start(&conn, vault, home);
-    attribution::observe(&conn, vault, home, snapshot_now);
-    mark_external_gap(&conn, vault, home);
-    let mut events = HashMap::new();
-    let mut cache = Vec::new();
-    let mut known = HashMap::new();
-    let projects = home.join(".claude").join("projects");
-    if let Ok(meta) = fs::symlink_metadata(&projects) {
-        if meta.is_dir() && private::safe(&projects).is_ok() {
-            if let Ok(mut q) = conn.prepare(
-                "SELECT file_key,size,mtime,offset,guard,COALESCE(effort,''),COALESCE(parser_version,0) FROM files",
-            ) {
-                if let Ok(rows) = q.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        FileCursor {
-                            size: r.get::<_, i64>(1)?.max(0) as u64,
-                            mtime: r.get::<_, i64>(2)?.max(0) as u64,
-                            offset: r.get::<_, i64>(3)?.max(0) as u64,
-                            guard: r.get::<_, String>(4)?,
-                            effort: r.get::<_, String>(5)?,
-                            parser_version: r.get::<_, i64>(6)?,
-                        },
-                    ))
-                }) {
-                    known.extend(rows.flatten());
-                }
-            }
-            scan_dir(&projects, 0, &mut events, &mut warnings, &mut cache, &known);
+    ingest_projects(&conn, vault, home, snapshot_now, &mut warnings);
+    // After ingestion, an unchanged ledger + identity catalog + live login within the same
+    // minute yields the same aggregate; reuse it instead of re-reading the full history.
+    let cache_key = snapshot_cache_key(
+        vault,
+        home,
+        &ledger_path,
+        period,
+        account_id,
+        offset,
+        fallback_name,
+        timezone.map(|tz| tz.name()),
+        snapshot_now,
+    );
+    if let Some(mut cached) = cache_key.as_deref().and_then(cached_snapshot) {
+        cached.generated_at = snapshot_now;
+        return Ok(cached);
+    }
+    let snapshot = aggregate_snapshot(
+        &conn,
+        vault,
+        home,
+        period,
+        account_id,
+        offset,
+        fallback_name,
+        timezone,
+        snapshot_now,
+        start,
+        end,
+        hourly,
+        hourly_slots.take(),
+        warnings,
+    )?;
+    if let Some(key) = cache_key {
+        // The key is re-derived after the write-free aggregation; tracking_since initialization
+        // or any other write changes the ledger stamp and simply skips caching this round.
+        let still = snapshot_cache_key(
+            vault,
+            home,
+            &ledger_path,
+            period,
+            account_id,
+            offset,
+            fallback_name,
+            timezone.map(|tz| tz.name()),
+            snapshot_now,
+        );
+        if still.as_deref() == Some(key.as_str()) {
+            store_snapshot(key, &snapshot);
         }
     }
-    attribution::observe(&conn, vault, home, snapshot_now);
-    mark_external_gap(&conn, vault, home);
-    let mut boundaries = Vec::new();
-    if let Ok(mut q) = conn.prepare("SELECT ts,account_key FROM boundaries ORDER BY ts") {
-        if let Ok(rows) = q.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?.max(0) as u64,
-                r.get::<_, Option<String>>(1)?,
-            ))
-        }) {
-            boundaries.extend(rows.flatten());
-        }
+    Ok(snapshot)
+}
+
+static SNAPSHOT_CACHE: std::sync::Mutex<Option<HashMap<String, UsageSnapshot>>> =
+    std::sync::Mutex::new(None);
+const SNAPSHOT_CACHE_ENTRIES: usize = 24;
+
+fn file_stamp(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("{}:{mtime}", meta.len()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snapshot_cache_key(
+    vault: &Path,
+    home: &Path,
+    ledger: &Path,
+    period: &str,
+    account_id: Option<&str>,
+    offset: i32,
+    fallback_name: Option<&str>,
+    timezone: Option<&str>,
+    snapshot_now: u64,
+) -> Option<String> {
+    let ledger_stamp = file_stamp(ledger)?;
+    let catalog_stamp =
+        file_stamp(&vault.join("identities.sqlite")).unwrap_or_else(|| "none".into());
+    let live = live_account_key(vault, home).unwrap_or_default();
+    Some(hex_hash(
+        format!(
+            "{}\0{ledger_stamp}\0{catalog_stamp}\0{live}\0{period}\0{}\0{offset}\0{}\0{}\0{}",
+            ledger.to_string_lossy(),
+            account_id.unwrap_or("*"),
+            fallback_name.unwrap_or(""),
+            timezone.unwrap_or(""),
+            snapshot_now / 60
+        )
+        .as_bytes(),
+    ))
+}
+
+fn cached_snapshot(key: &str) -> Option<UsageSnapshot> {
+    SNAPSHOT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|cache| cache.get(key).cloned())
+}
+
+fn store_snapshot(key: String, snapshot: &UsageSnapshot) {
+    let mut guard = SNAPSHOT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if cache.len() >= SNAPSHOT_CACHE_ENTRIES {
+        cache.clear();
     }
-    if persist_scan(&conn, events, boundaries.as_slice(), &cache).is_err() {
-        warnings.push("partial_scan".into());
-    }
+    cache.insert(key, snapshot.clone());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_snapshot(
+    conn: &Connection,
+    vault: &Path,
+    home: &Path,
+    period: &str,
+    account_id: Option<&str>,
+    offset: i32,
+    fallback_name: Option<&str>,
+    timezone: Option<Tz>,
+    snapshot_now: u64,
+    start: Option<u64>,
+    end: Option<u64>,
+    hourly: bool,
+    mut hourly_slots: Option<Vec<UsageDaily>>,
+    mut warnings: Vec<String>,
+) -> Result<UsageSnapshot, String> {
     let tracking = conn
         .query_row(
             "SELECT value FROM meta WHERE key='tracking_since'",
@@ -2005,9 +3224,20 @@ pub(super) fn read_at_with_timezone_now(
     let mut buckets: BTreeMap<i64, UsageTotals> = BTreeMap::new();
     let mut models: BTreeMap<String, UsageTotals> = BTreeMap::new();
     let mut model_efforts: BTreeMap<String, BTreeMap<String, UsageTotals>> = BTreeMap::new();
+    let mut account_models: HashMap<String, BTreeMap<String, UsageTotals>> = HashMap::new();
+    let mut account_model_efforts: HashMap<String, BTreeMap<String, BTreeMap<String, UsageTotals>>> =
+        HashMap::new();
     let mut sessions = HashSet::new();
     let mut session_complete = true;
     let mut active_days = HashSet::new();
+    // Account ID → catalog key, so each row resolves its account in O(1).
+    let id_to_key: HashMap<String, String> = account_map
+        .iter()
+        .map(|(key, account)| (account.id.clone(), key.clone()))
+        .collect();
+    // Every IANA offset is a multiple of 15 minutes, so the local day (and day bucket) is
+    // constant within a 15-minute UTC slot. Rows arrive ordered by ts; memoize the slot.
+    let mut day_slot: Option<(u64, String, i64)> = None;
     for (owner, ts, model, effort, i, o, c, r, reason, session) in rows {
         if start.is_some_and(|s| ts < s) || end.is_some_and(|e| ts >= e) || ts > snapshot_now {
             continue;
@@ -2020,8 +3250,36 @@ pub(super) fn read_at_with_timezone_now(
         if id.is_none() {
             add_row(&mut unknown, i, o, c, r, reason);
         } else if let Some(id) = id.as_ref() {
-            if let Some(a) = account_map.values_mut().find(|a| &a.id == id) {
+            if let Some(a) = id_to_key.get(id).and_then(|key| account_map.get_mut(key)) {
                 add_row(&mut a.totals, i, o, c, r, reason);
+                add_row(
+                    account_models
+                        .entry(id.clone())
+                        .or_default()
+                        .entry(model.clone())
+                        .or_default(),
+                    i,
+                    o,
+                    c,
+                    r,
+                    reason,
+                );
+                if !effort.is_empty() {
+                    add_row(
+                        account_model_efforts
+                            .entry(id.clone())
+                            .or_default()
+                            .entry(model.clone())
+                            .or_default()
+                            .entry(effort.clone())
+                            .or_default(),
+                        i,
+                        o,
+                        c,
+                        r,
+                        reason,
+                    );
+                }
             }
         }
         let selected = match account_id {
@@ -2035,33 +3293,40 @@ pub(super) fn read_at_with_timezone_now(
             } else {
                 session_complete = false;
             }
-            active_days.insert(if let Some(timezone) = timezone {
-                local_datetime(timezone, ts)?
-                    .date_naive()
-                    .format("%Y-%m-%d")
-                    .to_string()
+            // Named zones: key on the 15-minute UTC slot. Fixed offsets (any minute value):
+            // key on the exact local day number, which is what both outputs derive from.
+            let local_second = (ts as i64).saturating_add(offset as i64 * 60);
+            let slot = if timezone.is_some() {
+                (ts / 900) as i64
             } else {
-                day_label(ts, offset)
-            });
+                local_second.div_euclid(86400)
+            };
+            if day_slot.as_ref().map(|(s, _, _)| *s as i64) != Some(slot) {
+                day_slot = Some(if let Some(timezone) = timezone {
+                    let date = local_datetime(timezone, ts)?.date_naive();
+                    (
+                        slot as u64,
+                        date.format("%Y-%m-%d").to_string(),
+                        date.num_days_from_ce() as i64,
+                    )
+                } else {
+                    (slot as u64, day_label(ts, offset), slot)
+                });
+            }
+            let (_, day, day_bucket) = day_slot.as_ref().expect("day slot initialized");
+            if !active_days.contains(day) {
+                active_days.insert(day.clone());
+            }
             add_row(&mut totals, i, o, c, r, reason);
-            let bucket = if let Some(timezone) = timezone {
-                if let Some(slots) = hourly_slots.as_ref() {
-                    let index = slots
-                        .partition_point(|slot| slot.start_at.unwrap_or(0) <= ts)
-                        .saturating_sub(1);
-                    slots[index].start_at.unwrap_or(0) as i64
-                } else {
-                    local_datetime(timezone, ts)?
-                        .date_naive()
-                        .num_days_from_ce() as i64
-                }
+            let bucket = if let Some(slots) = hourly_slots.as_ref().filter(|_| timezone.is_some()) {
+                let index = slots
+                    .partition_point(|slot| slot.start_at.unwrap_or(0) <= ts)
+                    .saturating_sub(1);
+                slots[index].start_at.unwrap_or(0) as i64
+            } else if timezone.is_none() && hourly {
+                local_second.div_euclid(3600)
             } else {
-                let local_second = (ts as i64).saturating_add(offset as i64 * 60);
-                if hourly {
-                    local_second.div_euclid(3600)
-                } else {
-                    local_second.div_euclid(86400)
-                }
+                *day_bucket
             };
             add_row(buckets.entry(bucket).or_default(), i, o, c, r, reason);
             add_row(models.entry(model.clone()).or_default(), i, o, c, r, reason);
@@ -2088,8 +3353,108 @@ pub(super) fn read_at_with_timezone_now(
         warnings.sort();
         warnings.dedup();
     }
-    let mut accounts: Vec<_> = account_map.into_values().collect();
-    accounts.extend(unbound_accounts);
+    let mut raw_accounts: Vec<_> = account_map.into_values().collect();
+    raw_accounts.extend(unbound_accounts);
+    let manual_subs = super::subscription::read_store(vault);
+    let ledger_root = super::profile::read_ledger_root(vault);
+    let web_metadata_root = super::online::read_metadata_root(vault);
+    let active_slot_ids: HashSet<String> = vault
+        .parent()
+        .filter(|app_data| app_data.join("cli-slots").is_dir())
+        .map(|app_data| {
+            let slots_root = app_data.join("cli-slots");
+            let mut has_session_files = false;
+            let mut active_ids = HashSet::new();
+            if let Ok(entries) = fs::read_dir(&slots_root) {
+                for entry in entries.flatten() {
+                    let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    if !super::valid_id(&id) {
+                        continue;
+                    }
+                    let slot_dir = entry.path();
+                    if super::orchestrator::slots::slot_lease_fresh_by_mtime(&slot_dir) {
+                        active_ids.insert(id.clone());
+                    }
+                    if !has_session_files
+                        && slot_dir
+                            .join("sessions")
+                            .read_dir()
+                            .ok()
+                            .is_some_and(|mut d| d.next().is_some())
+                    {
+                        has_session_files = true;
+                    }
+                }
+            }
+            if has_session_files {
+                #[cfg(target_os = "windows")]
+                let procs_res = crate::windows::claude_processes();
+                #[cfg(not(target_os = "windows"))]
+                let procs_res: Result<Vec<crate::cleaner::ClaudeProcess>, String> =
+                    Ok(crate::cleaner::identity::running_processes());
+                if let Ok(procs) = procs_res {
+                    for (id, sessions) in
+                        super::orchestrator::slots::slot_sessions_by_record(app_data, &procs)
+                    {
+                        if !sessions.is_empty() {
+                            active_ids.insert(id);
+                        }
+                    }
+                }
+            }
+            active_ids
+        })
+        .unwrap_or_default();
+    let accounts: Vec<UsageAccountSummary> = raw_accounts
+        .into_iter()
+        .map(|acc| {
+            let acc_models = account_models.remove(&acc.id).unwrap_or_default();
+            let acc_efforts = account_model_efforts.remove(&acc.id).unwrap_or_default();
+            let plan = summaries.get(&acc.id).and_then(|val| {
+                let mut sum: super::profile::Summary = serde_json::from_value(val.clone()).ok()?;
+                super::profile::apply_parsed_ledger_to_summary(
+                    ledger_root.as_ref(),
+                    &mut sum,
+                    0,
+                    snapshot_now,
+                );
+                super::online::apply_parsed_metadata(
+                    web_metadata_root.as_ref(),
+                    sum.quota_identity.as_deref(),
+                    &mut sum.web,
+                );
+                super::profile::apply_web_plan_tier(&mut sum.plan, &sum.web);
+                super::profile::enforce_plan_quota_limits(
+                    sum.plan.as_deref(),
+                    &mut sum.quota_no_5h_limit,
+                );
+                let mut dummy_exp = None;
+                super::subscription::apply_manual_with_plan(
+                    &manual_subs,
+                    sum.quota_identity.as_deref(),
+                    Some(acc.id.as_str()),
+                    &mut sum.plan,
+                    &mut sum.quota_no_5h_limit,
+                    &mut sum.web,
+                    &mut dummy_exp,
+                );
+                sum.plan
+            });
+            let slot_active = active_slot_ids.contains(&acc.id);
+            UsageAccountSummary {
+                id: acc.id,
+                name: acc.name,
+                email: acc.email,
+                current: acc.current,
+                plan,
+                slot_active,
+                totals: acc.totals,
+                models: build_usage_models(acc_models, acc_efforts),
+            }
+        })
+        .collect();
     let earliest = buckets.keys().next().copied();
     let (first_bucket, last_bucket) = if let Some(timezone) = timezone {
         let today = local_datetime(timezone, snapshot_now)?
@@ -2144,33 +3509,8 @@ pub(super) fn read_at_with_timezone_now(
                 .find(|a| &a.id == id)
                 .map(|a| a.name.clone())
         });
-        let mut unassigned_requests = 0u64;
-        let mut unassigned_tokens = 0u64;
-        if let Ok(mut q) = conn
-            .prepare("SELECT COALESCE(account_key,''),input,output,creation,cache_read FROM events")
-        {
-            if let Ok(rows) = q.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?.max(0) as u64,
-                    r.get::<_, i64>(2)?.max(0) as u64,
-                    r.get::<_, i64>(3)?.max(0) as u64,
-                    r.get::<_, i64>(4)?.max(0) as u64,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    let (owner, i, o, c, r) = row;
-                    if owner.is_empty() || !key_to_id.contains_key(&owner) {
-                        unassigned_requests = unassigned_requests.saturating_add(1);
-                        unassigned_tokens = unassigned_tokens
-                            .saturating_add(i)
-                            .saturating_add(o)
-                            .saturating_add(c)
-                            .saturating_add(r);
-                    }
-                }
-            }
-        }
+        let (unassigned_requests, unassigned_tokens) =
+            count_unassigned_events(&conn, |owner| key_to_id.contains_key(owner));
         UsageAttributionConfig {
             fallback_account_id: effective_id,
             fallback_account_name,
@@ -2195,30 +3535,119 @@ pub(super) fn read_at_with_timezone_now(
         accounts,
         daily,
         granularity: if hourly { "hour" } else { "day" }.into(),
-        models: models
-            .into_iter()
-            .map(|(model, totals)| {
-                let mut efforts: Vec<UsageEffort> = model_efforts
-                    .remove(&model)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(effort, totals)| UsageEffort { effort, totals })
-                    .collect();
-                efforts.sort_by(|a, b| {
-                    b.totals
-                        .total_tokens
-                        .cmp(&a.totals.total_tokens)
-                        .then_with(|| effort_rank(&a.effort).cmp(&effort_rank(&b.effort)))
-                        .then_with(|| a.effort.cmp(&b.effort))
-                });
-                UsageModel {
-                    model,
-                    totals,
-                    efforts,
-                }
-            })
-            .collect(),
+        models: build_usage_models(models, model_efforts),
         warnings,
         attribution,
     })
+}
+
+#[cfg(test)]
+mod bg_perf_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn monitor_usage_throttles_ingest_to_15s_and_single_parse_observe_keeps_projection() {
+        let dir = std::env::temp_dir().join(format!(
+            "claude-local-usage-throttle-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault = dir.join("vault");
+        let home = dir.join("home");
+        let project = home.join(".claude/projects/demo");
+        private::directory(&vault).unwrap();
+        private::directory(&project).unwrap();
+        private::write(&vault.join("key.bin"), &[42; 32]).unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "oauthAccount": {
+                    "accountUuid": "synth-uuid-1",
+                    "organizationUuid": "synth-org-1",
+                    "displayName": "Synth User",
+                    "emailAddress": "synth@example.invalid"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let base = now();
+        // Prime the observed login window before the synthetic turns so attribution owns them.
+        let prime = monitor_usage(&vault, &home, base - 30).unwrap().unwrap();
+        assert_eq!(prime.totals.requests, 0);
+        let t0 = {
+            let conn = open_ledger(&vault.join("usage.sqlite")).unwrap();
+            effective_last_scan(&conn).unwrap()
+        };
+        let ts = DateTime::<Utc>::from_timestamp((base - 10) as i64, 0)
+            .unwrap()
+            .to_rfc3339();
+        let jsonl = project.join("sess-1.jsonl");
+        let mut f = File::create(&jsonl).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"type":"user","sessionId":"sess-1","parentUuid":null,"timestamp":ts,"message":{"content":"hi"}})
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"type":"assistant","sessionId":"sess-1","timestamp":ts,"requestId":"r1","isSidechain":false,"message":{"id":"m1","model":"claude-sonnet-5-5","usage":{"input_tokens":10,"output_tokens":20}}})
+        )
+        .unwrap();
+        drop(f);
+
+        assert!(!monitor_scan_due(t0 + 14, t0));
+        assert!(monitor_scan_due(t0 + 15, t0));
+
+        let first = monitor_usage(&vault, &home, t0 + 15).unwrap().unwrap();
+        assert_eq!(first.totals.requests, 1);
+        let t1 = {
+            let conn = open_ledger(&vault.join("usage.sqlite")).unwrap();
+            effective_last_scan(&conn).unwrap()
+        };
+
+        // Append a second turn; 5s and 14s after t1 are still within the 15s ingest throttle window.
+        let mut f = fs::OpenOptions::new().append(true).open(&jsonl).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"type":"assistant","sessionId":"sess-1","timestamp":ts,"requestId":"r2","isSidechain":false,"message":{"id":"m2","model":"claude-sonnet-5-5","usage":{"input_tokens":30,"output_tokens":40}}})
+        )
+        .unwrap();
+        drop(f);
+
+        let at_5 = monitor_usage(&vault, &home, t1 + 5).unwrap().unwrap();
+        assert_eq!(at_5.totals.requests, 1);
+        let at_14 = monitor_usage(&vault, &home, t1 + 14).unwrap().unwrap();
+        assert_eq!(at_14.totals.requests, 1);
+        let at_15 = monitor_usage(&vault, &home, t1 + 15).unwrap().unwrap();
+        assert_eq!(at_15.totals.requests, 2);
+
+        // Verify single-parse attribution::observe populated display metadata and live_windows.
+        let conn = open_ledger(&vault.join("usage.sqlite")).unwrap();
+        let (name, email): (String, Option<String>) = conn
+            .query_row(
+                "SELECT name,email FROM usage_identities WHERE account_key=?1",
+                [&first.account_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Synth User");
+        assert_eq!(email.as_deref(), Some("synth@example.invalid"));
+
+        // Corrupt `.claude.json` drops live key and avoids dirtying usage_identities.
+        fs::write(home.join(".claude.json"), b"{bad json").unwrap();
+        assert!(attribution::observe(&conn, &vault, &home, t1 + 20).is_none());
+        assert!(monitor_usage(&vault, &home, t1 + 20).unwrap().is_none());
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

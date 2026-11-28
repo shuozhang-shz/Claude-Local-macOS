@@ -1,5 +1,5 @@
 // [INPUT]: Synthetic token counters and fixed local calendar dates.
-// [OUTPUT]: Four-part composition, cache denominator, USD API cost & cache savings estimation, precise counters, calendar spans and elapsed-only trend summary regressions.
+// [OUTPUT]: Four-part composition, cache denominator, USD API cost & session efficiency estimation, precise counters, calendar spans and elapsed-only trend summary regressions.
 // [POS]: Pure presentation tests; no runtime identities or browser profiles.
 // [PROTOCOL]: Keep tests proportional to the usage presentation contract.
 import {expect, test} from 'bun:test';
@@ -10,11 +10,14 @@ import {
   emptyUsage,
   estimateSnapshotCostUsd,
   estimateTotalsCostUsd,
+  formatTurnsPerSession,
   formatUsageNumber,
+  formatUsagePeakBucketLabel,
   formatUsdCost,
   resolveModelPricing,
   sortUsageEfforts,
   sortUsageModels,
+  summarizeSessionEfficiency,
   summarizeUsageTrend,
   tokenComposition,
 } from './usage-model';
@@ -105,10 +108,13 @@ test('hourly averages divide by actual elapsed interval duration for partial DST
   expect(summarizeUsageTrend(rows)).toEqual({average: 60, peak: rows[0]});
 });
 
-test('detectModelFamily classifies Opus, Sonnet, Fable and Haiku identifiers cleanly', () => {
+test('detectModelFamily classifies Opus, Sonnet, Fable/Mythos and Haiku identifiers cleanly', () => {
   expect(detectModelFamily('claude-opus-4-7')).toEqual({key: 'opus', label: 'Opus'});
   expect(detectModelFamily('claude-sonnet-4-6')).toEqual({key: 'sonnet', label: 'Sonnet'});
   expect(detectModelFamily('claude-fable-preview')).toEqual({key: 'fable', label: 'Fable'});
+  expect(detectModelFamily('claude-fable-5-2')).toEqual({key: 'fable', label: 'Fable'});
+  expect(detectModelFamily('claude-mythos-5-2')).toEqual({key: 'fable', label: 'Mythos'});
+  expect(detectModelFamily('claude-mythos-preview')).toEqual({key: 'fable', label: 'Mythos'});
   expect(detectModelFamily('claude-haiku-4-5')).toEqual({key: 'haiku', label: 'Haiku'});
   expect(detectModelFamily('claude-test-model')).toEqual({key: 'other', label: null});
 });
@@ -137,6 +143,18 @@ test('estimates USD API cost and prompt cache savings across Opus 5.5/4.6, Sonne
     outputPerM: 25,
     cacheWritePerM: 6.25,
     cacheReadPerM: 0.5,
+  });
+  expect(resolveModelPricing('claude-fable-5-2')).toEqual({
+    inputPerM: 8,
+    outputPerM: 40,
+    cacheWritePerM: 10,
+    cacheReadPerM: 0.2,
+  });
+  expect(resolveModelPricing('claude-fable-5-1')).toEqual({
+    inputPerM: 10,
+    outputPerM: 50,
+    cacheWritePerM: 12.5,
+    cacheReadPerM: 0.25,
   });
   const opus55 = estimateTotalsCostUsd({
     ...emptyUsage(),
@@ -200,11 +218,86 @@ test('sortUsageEfforts orders thinking depth from max -> xhigh -> high -> medium
     {effort: 'max', totals: {...emptyUsage(), total_tokens: 88_300}},
     {effort: 'xhigh', totals: {...emptyUsage(), total_tokens: 500_000}},
   ];
-  expect(sortUsageEfforts(efforts).map(e => e.effort)).toEqual([
+    expect(sortUsageEfforts(efforts).map(e => e.effort)).toEqual([
     'max',
     'xhigh',
     'high',
     'medium',
     'low',
   ]);
+});
+
+test('differentiates Mythos preview, Mythos 5.2 and Mythos 5.1 pricing tiers', () => {
+  expect(resolveModelPricing('claude-mythos-preview')).toEqual({
+    inputPerM: 25,
+    outputPerM: 125,
+    cacheWritePerM: 31.25,
+    cacheReadPerM: 2.5,
+  });
+  expect(resolveModelPricing('claude-mythos-5-2')).toEqual({
+    inputPerM: 8,
+    outputPerM: 40,
+    cacheWritePerM: 10,
+    cacheReadPerM: 0.2,
+  });
+  expect(resolveModelPricing('claude-mythos-5-1')).toEqual({
+    inputPerM: 10,
+    outputPerM: 50,
+    cacheWritePerM: 12.5,
+    cacheReadPerM: 0.25,
+  });
+});
+
+test('formatUsagePeakBucketLabel extracts HH:mm cleanly across named-timezone hourly, legacy hourly and daily keys', () => {
+  expect(formatUsagePeakBucketLabel('2026-11-10T14:00-05:00', true)).toBe('14:00');
+  expect(formatUsagePeakBucketLabel('2026-04-05T01:30+10:30', true)).toBe('01:30');
+  expect(formatUsagePeakBucketLabel('2026-11-10T09:00', true)).toBe('09:00');
+  expect(formatUsagePeakBucketLabel('2026-11-10', false)).toBe('11-10');
+});
+
+test('summarizeSessionEfficiency computes avg session cost, turns and output across heavy, zero and legacy states', () => {
+  expect(summarizeSessionEfficiency(null, null, 0)).toEqual({
+    sessions: null,
+    avgSessionCostUsd: null,
+    avgTurnsPerSession: null,
+    avgOutputPerSession: null,
+    avgTokensPerSession: null,
+  });
+
+  const heavy = summarizeSessionEfficiency(
+    {
+      ...emptyUsage(),
+      output_tokens: 62_600_000,
+      total_tokens: 12_000_000_000,
+      requests: 35_800,
+      sessions: 159,
+    },
+    {sessions: 159, active_days: 32},
+    4710.83,
+  );
+  expect(heavy.sessions).toBe(159);
+  expect(formatUsdCost(heavy.avgSessionCostUsd!)).toBe('$29.63');
+  expect(formatTurnsPerSession(heavy.avgTurnsPerSession!, 'zh')).toBe('225');
+  expect(heavy.avgOutputPerSession).toBe(393_711);
+
+  expect(formatTurnsPerSession(4.5, 'en')).toBe('4.5');
+  expect(formatTurnsPerSession(10.0, 'en')).toBe('10');
+
+  const zero = summarizeSessionEfficiency({...emptyUsage(), requests: 0, sessions: 0}, {sessions: 0, active_days: 0}, 0);
+  expect(zero).toEqual({
+    sessions: 0,
+    avgSessionCostUsd: 0,
+    avgTurnsPerSession: null,
+    avgOutputPerSession: null,
+    avgTokensPerSession: null,
+  });
+
+  const legacy = summarizeSessionEfficiency({...emptyUsage(), requests: 50, total_tokens: 5_000}, undefined, 1.25);
+  expect(legacy).toEqual({
+    sessions: null,
+    avgSessionCostUsd: null,
+    avgTurnsPerSession: null,
+    avgOutputPerSession: null,
+    avgTokensPerSession: null,
+  });
 });

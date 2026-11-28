@@ -1,10 +1,10 @@
 /**
- * [INPUT]: 原生只读环境快照（浏览器远程 DNS 锁、Mihomo 结构特征、Claude CLI 遥测护盾/MCP 供应链审计、网卡 RFC1918 候选）与三路边缘 trace 一致性实测结果。
- * [OUTPUT]: 六项有界配置/HTTP 出口评估与同上下文遮罩浏览器归属、严格 RFC1918 校验、Mihomo strict-route 覆写片段、桌面/移动端全量 Claude+Datadog+GrowthBook+Persona 防漏分流规则、CLI/浏览器同端口双协议对等判定、CLI 防漏环境变量片段与安全边界纯函数审计、安全随机源缺失即失败的内存桥接凭据与双语提示词。
+ * [INPUT]: 原生只读环境快照（浏览器远程 DNS 锁、Mihomo 结构特征含 Sift/Hexagon 规则标志 has_sift_rules 与遥测规则标志 has_telemetry_rules、Claude CLI 遥测护盾/MCP 供应链审计、网卡 RFC1918 候选）与三路边缘 trace 一致性实测结果。
+ * [OUTPUT]: 六项有界配置/HTTP 出口评估与同上下文遮罩浏览器归属（含 kyc_routing_rules 的 missingSift / missingTelemetry 细项告警）、多信号机房优先拦截与美区/主流地区家宽 ASN/ISP 分类（classifyRiskExitIsp / formatExitIspLabel）、因果对齐的顶栏态势文案路由（resolveRiskBanner）、严格 RFC1918 校验、Mihomo strict-route 覆写片段与只读多端口 Clash YAML 生成器（buildMultiPortClashYaml）、桌面/移动端全量 Claude+Datadog+GrowthBook+Persona/Yoti+Sift/Hexagon 防漏分流规则与桌面长 SSE 流 TCP keep-alive 保活（disable-keep-alive: false / keep-alive-idle / keep-alive-interval）、CLI/浏览器同端口双协议对等判定、CLI 防漏环境变量片段与安全边界纯函数审计（含统一护盾、NO_PROXY loopback 必填与 MCP 边界判定）、安全随机源缺失即失败的内存桥接凭据与双语提示词。
  * [POS]: 风控验证纯模型层；不持有上游家宽密码、不落盘临时口令、不向公网暴露任何监听配置。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-import {classifyExitIsp, type Exit} from './browser-model';
+import {classifyBrowserExitIsp, extractCanonicalAsn, type Exit} from './browser-model';
 import type {Locale} from './i18n';
 
 export type BrowserDnsGuard = {
@@ -37,6 +37,7 @@ export type MihomoAudit = {
   dns_has_nameserver_policy: boolean;
   has_claude_rules: boolean;
   has_persona_rules: boolean;
+  has_sift_rules?: boolean;
   has_telemetry_rules?: boolean;
   has_quic_reject: boolean;
   has_geoip_cn: boolean;
@@ -46,8 +47,10 @@ export type MihomoAudit = {
 export type CliSecurityAudit = {
   settings_present?: boolean;
   telemetry_shield_active: boolean;
+  nonessential_traffic_blocked?: boolean;
   proxy_env_complete: boolean;
   socks5_in_cli_env: boolean;
+  non_english_language?: boolean;
   unpinned_npx_count: number;
   remote_http_mcp_count: number;
   windows_bare_npx_count: number;
@@ -221,6 +224,145 @@ export function summarizeRiskChecks(checks: readonly RiskCheckItem[]): RiskCheck
   if (checks.every(item => item.status === 'pending')) return 'pending';
   if (checks.some(item => item.status === 'warn' || item.status === 'pending')) return 'warn';
   return 'ok';
+}
+
+export function classifyRiskExitIsp(
+  exit?: Pick<Exit, 'isp' | 'asn' | 'hosting'> | null,
+): 'isp' | 'hosting' | 'unknown' {
+  return classifyBrowserExitIsp(exit);
+}
+
+export function formatExitIspLabel(exit?: Pick<Exit, 'isp' | 'asn'> | null): string {
+  const isp = exit?.isp?.trim() || '';
+  const asn = extractCanonicalAsn(exit);
+  if (!isp && !asn) return '—';
+  if (!isp) return asn!;
+  if (asn && !new RegExp(`\\b${asn}\\b`, 'i').test(isp)) {
+    return `${isp} · ${asn}`;
+  }
+  return isp;
+}
+
+export function resolveRiskBanner(
+  local: LocalRiskSnapshot | null,
+  probe: ConsistencyProbeReport | null,
+  checks: readonly RiskCheckItem[],
+): {status: RiskCheckStatus; titleKey: string; descKey: string} {
+  if (!local) {
+    return {
+      status: 'pending',
+      titleKey: 'risk.auditStatus.pendingTitle',
+      descKey: 'risk.auditStatus.pendingDesc',
+    };
+  }
+  const staticChecks = checks.filter(
+    item =>
+      item.id === 'browser_dns_lock' ||
+      item.id === 'mihomo_dns_leak' ||
+      item.id === 'kyc_routing_rules',
+  );
+  const staticAllOk =
+    staticChecks.length === 3 && staticChecks.every(item => item.status === 'ok');
+  const staticHasWarnOrFail = staticChecks.some(
+    item => item.status === 'warn' || item.status === 'fail',
+  );
+  const strictRouteNeedsFix = Boolean(
+    local.mihomo.tun_enabled === true && local.mihomo.tun_strict_route === false,
+  );
+  const overall = summarizeRiskChecks(checks);
+
+  if (!probe) {
+    if (staticAllOk) {
+      return {
+        status: 'ok',
+        titleKey: 'risk.auditStatus.localReadyTitle',
+        descKey: 'risk.auditStatus.localReadyDesc',
+      };
+    }
+    if (staticHasWarnOrFail) {
+      return {
+        status: overall === 'fail' ? 'fail' : 'warn',
+        titleKey: 'risk.auditStatus.warnTitle',
+        descKey: strictRouteNeedsFix
+          ? 'risk.auditStatus.warnDesc'
+          : 'risk.auditStatus.warnStaticNoStrictDesc',
+      };
+    }
+    return {
+      status: overall === 'pending' ? 'pending' : 'warn',
+      titleKey:
+        overall === 'pending'
+          ? 'risk.auditStatus.pendingTitle'
+          : 'risk.auditStatus.staticPendingTitle',
+      descKey:
+        overall === 'pending'
+          ? 'risk.auditStatus.pendingDesc'
+          : 'risk.auditStatus.staticPendingDesc',
+    };
+  }
+
+  if (overall === 'ok') {
+    return {
+      status: 'ok',
+      titleKey: 'risk.auditStatus.okTitle',
+      descKey: 'risk.auditStatus.okDesc',
+    };
+  }
+
+  const claudeCheck = checks.find(item => item.id === 'claude_exit');
+  const personaCheck = checks.find(item => item.id === 'persona_consistency');
+  const ispCheck = checks.find(item => item.id === 'exit_isp_kind');
+  const staticHasFail = staticChecks.some(item => item.status === 'fail');
+
+  if (
+    ispCheck?.status === 'fail' &&
+    claudeCheck?.status !== 'fail' &&
+    personaCheck?.status !== 'fail' &&
+    !staticHasFail
+  ) {
+    return {
+      status: 'fail',
+      titleKey: 'risk.auditStatus.ispHostingTitle',
+      descKey: 'risk.auditStatus.ispHostingDesc',
+    };
+  }
+
+  if (staticAllOk) {
+    if (claudeCheck?.status === 'ok' && personaCheck?.status === 'ok') {
+      return {
+        status: 'warn',
+        titleKey: 'risk.auditStatus.ispPendingTitle',
+        descKey: 'risk.auditStatus.ispPendingDesc',
+      };
+    }
+    if (overall === 'fail') {
+      return {
+        status: 'fail',
+        titleKey: 'risk.auditStatus.failTitle',
+        descKey: 'risk.auditStatus.failDesc',
+      };
+    }
+    return {
+      status: 'warn',
+      titleKey: 'risk.auditStatus.probeWarnTitle',
+      descKey: 'risk.auditStatus.probeWarnDesc',
+    };
+  }
+
+  if (overall === 'fail') {
+    return {
+      status: 'fail',
+      titleKey: 'risk.auditStatus.failTitle',
+      descKey: 'risk.auditStatus.failDesc',
+    };
+  }
+  return {
+    status: 'warn',
+    titleKey: 'risk.auditStatus.warnTitle',
+    descKey: strictRouteNeedsFix
+      ? 'risk.auditStatus.warnDesc'
+      : 'risk.auditStatus.warnStaticNoStrictDesc',
+  };
 }
 
 export function evaluateRiskChecks(
@@ -440,28 +582,48 @@ export function evaluateRiskChecks(
     }
   } else if (local.mihomo.config_source !== 'running_core' || local.mihomo.config_source_status !== 'confirmed') {
     checks.push({id: 'kyc_routing_rules', status: 'pending', titleKey: 'risk.check.kycRoutingRules.title', summaryKey: 'risk.check.kycRoutingRules.unconfirmedSource'});
-  } else if (!local.mihomo.has_persona_rules) {
-    checks.push({
-      id: 'kyc_routing_rules',
-      status: 'warn',
-      titleKey: 'risk.check.kycRoutingRules.title',
-      summaryKey: 'risk.check.kycRoutingRules.missingPersona',
-    });
-  } else if (!local.mihomo.has_quic_reject || !local.mihomo.dedicated_listener_port) {
-    checks.push({
-      id: 'kyc_routing_rules',
-      status: 'warn',
-      titleKey: 'risk.check.kycRoutingRules.title',
-      summaryKey: 'risk.check.kycRoutingRules.warnMissingQuicOrListener',
-    });
   } else {
-    checks.push({
-      id: 'kyc_routing_rules',
-      status: 'ok',
-      titleKey: 'risk.check.kycRoutingRules.title',
-      summaryKey: 'risk.check.kycRoutingRules.okFull',
-      summaryParams: {port: local.mihomo.dedicated_listener_port},
-    });
+    const detailKeys: string[] = [];
+    if (local.mihomo.has_sift_rules === false) {
+      detailKeys.push('risk.check.kycRoutingRules.missingSift');
+    }
+    if (local.mihomo.has_telemetry_rules === false) {
+      detailKeys.push('risk.check.kycRoutingRules.missingTelemetry');
+    }
+    if (!local.mihomo.has_persona_rules) {
+      checks.push({
+        id: 'kyc_routing_rules',
+        status: 'warn',
+        titleKey: 'risk.check.kycRoutingRules.title',
+        summaryKey: 'risk.check.kycRoutingRules.missingPersona',
+        ...(detailKeys.length > 0 ? {detailKeys} : {}),
+      });
+    } else if (!local.mihomo.has_quic_reject || !local.mihomo.dedicated_listener_port) {
+      checks.push({
+        id: 'kyc_routing_rules',
+        status: 'warn',
+        titleKey: 'risk.check.kycRoutingRules.title',
+        summaryKey: 'risk.check.kycRoutingRules.warnMissingQuicOrListener',
+        ...(detailKeys.length > 0 ? {detailKeys} : {}),
+      });
+    } else if (detailKeys.length > 0) {
+      checks.push({
+        id: 'kyc_routing_rules',
+        status: 'warn',
+        titleKey: 'risk.check.kycRoutingRules.title',
+        summaryKey: 'risk.check.kycRoutingRules.warnIncompleteRules',
+        summaryParams: {port: local.mihomo.dedicated_listener_port},
+        detailKeys,
+      });
+    } else {
+      checks.push({
+        id: 'kyc_routing_rules',
+        status: 'ok',
+        titleKey: 'risk.check.kycRoutingRules.title',
+        summaryKey: 'risk.check.kycRoutingRules.okFull',
+        summaryParams: {port: local.mihomo.dedicated_listener_port},
+      });
+    }
   }
 
   // 6. 出口住宅 ISP / 机房属性核验
@@ -473,8 +635,8 @@ export function evaluateRiskChecks(
       summaryKey: 'risk.check.exitIspKind.pending',
     });
   } else {
-    const kind = classifyExitIsp(probe.exit_isp);
-    const ispLabel = probe.exit_isp?.isp || probe.exit_isp?.asn || '—';
+    const kind = classifyRiskExitIsp(probe.exit_isp);
+    const ispLabel = formatExitIspLabel(probe.exit_isp);
     if (kind === 'isp') {
       checks.push({
         id: 'exit_isp_kind',
@@ -547,13 +709,23 @@ const MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES = [
   'claude.ai',
   'claude.com',
   'anthropic.com',
+  'clau.de',
+  'ant.dev',
+  'antspace.dev',
+  'anthropic.dev',
+  'anthropic.team',
   'claude.app',
   'claude.dev',
+  'claude.new',
   'claude.site',
-  'ant.dev',
-  'anthropic.dev',
   'claudeusercontent.com',
+  'claudemcpclient.com',
   'claudemcpcontent.com',
+  'claudepages.dev',
+  'claudestudio.com',
+  'claudeacademy.com',
+  'chatbotclaude.com',
+  'http-intake.logs.us5.datadoghq.com',
   'datadoghq.com',
   'browser-intake-us5-datadoghq.com',
   'browser-intake-datadoghq.com',
@@ -563,18 +735,40 @@ const MOBILE_ANTI_LEAK_DOMAIN_SUFFIXES = [
   'statsig.com',
   'statsigapi.net',
   'featuregates.org',
+  'prodregistryv2.org',
+  'beyondwickedmapping.org',
   'growthbook.io',
   'sentry.io',
   'segment.io',
   'intercom.io',
+  'intercomcdn.com',
+  'intercomassets.com',
   'storage.googleapis.com',
   'withpersona.com',
   'persona.com',
   'persona.org',
+  'personacustomer.com',
+  'persona-cdn.com',
+  'yoti.com',
   'stripe.com',
   'stripe.network',
+  'stripecdn.com',
+  'stripe.global',
+  'paypal.com',
+  'paypalobjects.com',
+  'paypal-mktg.com',
+  'braintreegateway.com',
+  'braintree-api.com',
   'hcaptcha.com',
+  'challenges.cloudflare.com',
   'arkoselabs.com',
+  'funcaptcha.com',
+  'workos.com',
+  'authkit.app',
+  'sift.com',
+  'siftscience.com',
+  'hexagon-cdn.com',
+  'hexagon-analytics.com',
   'cloudflare.com',
 ] as const;
 
@@ -689,6 +883,8 @@ export function buildMobileBridgeConfig(opts: {
       '    - 10.0.0.0/8',
       '    - 172.16.0.0/12',
       '    - 192.168.0.0/16',
+      '  inet6-route-exclude-address:',
+      '    - ::1/128',
       '  dns-hijack:',
       '    - any:53',
       '    - tcp://any:53',
@@ -876,7 +1072,7 @@ export function buildDesktopDnsFixPrompt(opts: {
     return [
       `Please inspect and harden my local ${clientName} configuration to eliminate WebRTC leaks, DNS leaks, and KYC split-routing between claude.ai and withpersona.com.`,
       '1. Back Up & Persist Across Subscription Updates: Back up the active profile and place all changes in the persistent Global Extend Config (Merge) or Extend Script so subscription refreshes never overwrite them, preserving all existing nodes and subscriptions.',
-      '2. Unified KYC & Anti-Fraud Residential Routing: Route ALL of the following domains and DoH resolver IPs to the EXACT SAME static residential exit used by claude.ai (never transit/fallback nodes): claude.ai, claude.com, anthropic.com, clau.de, claude.app, claude.dev, claude.site, ant.dev, anthropic.dev, claudeusercontent.com, claudemcpcontent.com, datadoghq.com, browser-intake-us5-datadoghq.com, browser-intake-datadoghq.com, datadoghq.eu, ddog-gov.com (plus DOMAIN-KEYWORD,datadoghq), growthbook.io, storage.googleapis.com, withpersona.com, persona.com, persona.org, personacustomer.com, persona-cdn.com, stripe.com, stripe.network, stripecdn.com, stripe.global, paypal.com, paypalobjects.com, paypal-mktg.com, braintreegateway.com, braintree-api.com, hcaptcha.com, challenges.cloudflare.com, arkoselabs.com, funcaptcha.com, workos.com, authkit.app, sift.com, siftscience.com, sentry.io, intercom.io, intercomcdn.com, intercomassets.com, statsig.com, statsigapi.net, featuregates.org, prodregistryv2.org, openai.com, chatgpt.com, oaistatic.com, oaiusercontent.com, auth0.com, ipquery.io, ippure.com, plus IP-CIDR 1.1.1.1/32, 1.0.0.1/32, 8.8.8.8/32, 8.8.4.4/32 (no-resolve) and Fake-IP leak guard IP-CIDR,198.18.0.0/15,REJECT,no-resolve. Keep localhost, 127.0.0.1 and ::1 DIRECT.',
+      '2. Unified KYC & Anti-Fraud Residential Routing: Route ALL of the following domains and DoH resolver IPs at highest priority to the EXACT SAME static residential exit used by claude.ai (never transit/fallback nodes, and never place IP-CIDR/GEOIP rules without `no-resolve` above them): claude.ai, claude.com, anthropic.com, clau.de, ant.dev, antspace.dev, anthropic.dev, anthropic.team, claude.app, claude.dev, claude.new, claude.site, claudeusercontent.com, claudemcpclient.com, claudemcpcontent.com, claudepages.dev, claudestudio.com, claudeacademy.com, chatbotclaude.com (plus GEOSITE,anthropic when GeoSite is enabled), http-intake.logs.us5.datadoghq.com, datadoghq.com, browser-intake-us5-datadoghq.com, browser-intake-datadoghq.com, datadoghq.eu, ddog-gov.com (plus DOMAIN-KEYWORD,datadoghq), growthbook.io, storage.googleapis.com, withpersona.com, persona.com, persona.org, personacustomer.com, persona-cdn.com, yoti.com, stripe.com, stripe.network, stripecdn.com, stripe.global, paypal.com, paypalobjects.com, paypal-mktg.com, braintreegateway.com, braintree-api.com, hcaptcha.com, challenges.cloudflare.com, arkoselabs.com, funcaptcha.com, workos.com, authkit.app, sift.com, siftscience.com, hexagon-cdn.com, hexagon-analytics.com, sentry.io, intercom.io, intercomcdn.com, intercomassets.com, statsig.anthropic.com, statsig.com, statsigapi.net, featuregates.org, prodregistryv2.org, beyondwickedmapping.org, openai.com, chatgpt.com, oaistatic.com, oaiusercontent.com, auth0.com, ipquery.io, ipinfo.io, ip.sb, geojs.io, ipwho.is, ippure.com, plus IP-CIDR 1.1.1.1/32, 1.0.0.1/32, 8.8.8.8/32, 8.8.4.4/32 (no-resolve) and Fake-IP leak guard IP-CIDR,198.18.0.0/15,REJECT,no-resolve. Keep localhost, 127.0.0.1 and ::1 DIRECT.',
       '3. Block WebRTC STUN/TURN, QUIC UDP & Dual-Stack IPv6 Leaks: Set top-level `ipv6: false` and `dns.ipv6: false` (preventing native IPv6 bypass when the residential SOCKS5 exit is IPv4-only), and add explicit rules rejecting UDP ports 443 (QUIC), 3478, 19302 and 5349 (WebRTC STUN/TURN) plus `DOMAIN-KEYWORD,stun,REJECT` (`AND,((NETWORK,UDP),(DST-PORT,443)),REJECT`, `AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT`, `AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT`, `AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT`) so neither TUN nor system browsers can leak real ISP UDP/WebRTC candidates.',
       '4. Eliminate Domestic Plaintext DNS Leaks (Campus/Enterprise Safe): Enable `sniffer.enable: true` (`parse-pure-ip: true`), `dns.respect-rules: true`, and `dns.direct-nameserver-follow-policy: true`; configure `proxy-server-nameserver` (`system`, `https://223.5.5.5/dns-query`, `https://1.12.12.12/dns-query`) strictly for resolving proxy server hostnames; use IP-literal encrypted remote DoH (`https://1.1.1.1/dns-query`, `https://8.8.8.8/dns-query` — avoids campus UDP:53 bootstrap hangs) for non-CN / Claude / Persona domains while keeping `geosite:cn,private` on `system` + domestic DoH via `nameserver-policy`; and set `tun.strict-route: true` with `inet4-route-exclude-address: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]` and `dns-hijack: [any:53, tcp://any:53]` so multi-homed Windows adapters never leak DNS while intranet/domestic traffic stays fast.',
       listenerLine,
@@ -894,7 +1090,7 @@ export function buildDesktopDnsFixPrompt(opts: {
   return [
     `请检查并加固我本机的 ${clientName} 配置，彻底根治 WebRTC 穿透泄露、DNS 抢答泄露以及 claude.ai 与 KYC 核验服务 withpersona.com 跨域名分流不一致的问题：`,
     '1. 先备份并写入持久化覆写层：先完整备份当前生效配置文件与全局扩展覆写配置/脚本（Merge / Script），将修改写入不会被订阅刷新冲掉的扩展覆写层，保留原有订阅、节点与无关分流规则。',
-    '2. 补齐 KYC 与风控全链路同源家宽分流：将以下域名与远程 DoH 解析器 IP 全部强制指向与 claude.ai 完全相同的静态住宅出口策略组（严禁漏入默认中转节点或直连）：claude.ai、claude.com、anthropic.com、clau.de、claude.app、claude.dev、claude.site、ant.dev、anthropic.dev、claudeusercontent.com、claudemcpcontent.com、datadoghq.com、browser-intake-us5-datadoghq.com、browser-intake-datadoghq.com、datadoghq.eu、ddog-gov.com（及 DOMAIN-KEYWORD,datadoghq）、growthbook.io、storage.googleapis.com、withpersona.com、persona.com、persona.org、personacustomer.com、persona-cdn.com、stripe.com、stripe.network、stripecdn.com、stripe.global、paypal.com、paypalobjects.com、paypal-mktg.com、braintreegateway.com、braintree-api.com、hcaptcha.com、challenges.cloudflare.com、arkoselabs.com、funcaptcha.com、workos.com、authkit.app、sift.com、siftscience.com、sentry.io、intercom.io、intercomcdn.com、intercomassets.com、statsig.com、statsigapi.net、featuregates.org、prodregistryv2.org、openai.com、chatgpt.com、oaistatic.com、oaiusercontent.com、auth0.com、ipquery.io、ippure.com，以及 `IP-CIDR,1.1.1.1/32`、`IP-CIDR,1.0.0.1/32`、`IP-CIDR,8.8.8.8/32`、`IP-CIDR,8.8.4.4/32`（`no-resolve`）和防 Fake-IP 漏出规则 `IP-CIDR,198.18.0.0/15,REJECT,no-resolve`；同时确保 localhost、127.0.0.1、::1 本地回调保持 DIRECT。',
+    '2. 补齐 KYC 与风控全链路同源家宽分流：将以下域名与远程 DoH 解析器 IP 以最高优先级全部强制指向与 claude.ai 完全相同的静态住宅出口策略组（严禁漏入默认中转节点或直连，且严禁在上方放置缺少 `no-resolve` 的 IP-CIDR/GEOIP 规则）：claude.ai、claude.com、anthropic.com、clau.de、ant.dev、antspace.dev、anthropic.dev、anthropic.team、claude.app、claude.dev、claude.new、claude.site、claudeusercontent.com、claudemcpclient.com、claudemcpcontent.com、claudepages.dev、claudestudio.com、claudeacademy.com、chatbotclaude.com（若内核已启用 GeoSite 可同步添加 GEOSITE,anthropic）、http-intake.logs.us5.datadoghq.com、datadoghq.com、browser-intake-us5-datadoghq.com、browser-intake-datadoghq.com、datadoghq.eu、ddog-gov.com（及 DOMAIN-KEYWORD,datadoghq）、growthbook.io、storage.googleapis.com、withpersona.com、persona.com、persona.org、personacustomer.com、persona-cdn.com、yoti.com、stripe.com、stripe.network、stripecdn.com、stripe.global、paypal.com、paypalobjects.com、paypal-mktg.com、braintreegateway.com、braintree-api.com、hcaptcha.com、challenges.cloudflare.com、arkoselabs.com、funcaptcha.com、workos.com、authkit.app、sift.com、siftscience.com、hexagon-cdn.com、hexagon-analytics.com、sentry.io、intercom.io、intercomcdn.com、intercomassets.com、statsig.anthropic.com、statsig.com、statsigapi.net、featuregates.org、prodregistryv2.org、beyondwickedmapping.org、openai.com、chatgpt.com、oaistatic.com、oaiusercontent.com、auth0.com、ipquery.io、ipinfo.io、ip.sb、geojs.io、ipwho.is、ippure.com，以及 `IP-CIDR,1.1.1.1/32`、`IP-CIDR,1.0.0.1/32`、`IP-CIDR,8.8.8.8/32`、`IP-CIDR,8.8.4.4/32`（`no-resolve`）和防 Fake-IP 漏出规则 `IP-CIDR,198.18.0.0/15,REJECT,no-resolve`；同时确保 localhost、127.0.0.1、::1 本地回调保持 DIRECT。',
     '3. 阻断 WebRTC STUN/TURN 穿透、QUIC UDP 旁路与双栈 IPv6 泄露：显式设置顶层 `ipv6: false` 与 `dns.ipv6: false`（防止纯 IPv4 静态家宽下本地运营商原生 IPv6 旁路抢答），并添加 `AND,((NETWORK,UDP),(DST-PORT,443)),REJECT`（阻断 HTTP/3 QUIC）以及 `AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT`、`AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT`、`AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT`、`DOMAIN-KEYWORD,stun,REJECT`（阻断 WebRTC STUN/TURN 探测），防止浏览器在 TUN 或直连下通过 UDP 暴露本机运营商真实公网 IP。',
     '4. 根治国内明文 DNS 抢答泄露（兼容校园网/企业内网）：开启 `sniffer.enable: true`（`parse-pure-ip: true`）、`dns.respect-rules: true` 与 `dns.direct-nameserver-follow-policy: true`；配置 `proxy-server-nameserver`（`system`、`https://223.5.5.5/dns-query`、`https://1.12.12.12/dns-query`）仅用于解析节点服务器域名；将海外及 Claude/Persona 域名的 `nameserver` 切换至纯 IP 远程加密 DoH（`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`，规避校园网封锁 UDP:53 导致的域名 DoH 引导死锁），并在 `nameserver-policy` 中让 `geosite:cn,private` 保留 `system` + 国内 DoH；若启用了 TUN，开启 `strict-route: true` 并配置 `inet4-route-exclude-address: [127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]` 与 `dns-hijack: [any:53, tcp://any:53]`，既阻断双网卡明文 DNS 泄露又确保内网与国内直连秒开。',
     listenerLineZh,
@@ -940,7 +1136,7 @@ export function buildStandaloneMobilePrompt(opts: {
     return [
       `My PC is on a public/campus network or AP-isolated Wi-Fi where LAN port sharing is unsafe. Generate a standalone Global TUN configuration for ${clientLabel} on my phone using the exact same two-hop residential chain as my PC (iKuuu transit -> Kookeey static residential SOCKS5):`,
       '1. Ask me for my transit node and static residential SOCKS5 host/port/username/password if not already provided in this local session.',
-      `2. Build a complete, importable ${clientLabel} configuration that chains Transit -> Static Residential (via dialer-proxy / underlying-proxy / detour), enables Global TUN, routes ALL traffic (including claude.ai, claude.com, anthropic.com, datadoghq.com, growthbook.io, and withpersona.com) through the static residential exit, uses IP-literal encrypted remote DoH DNS (https://1.1.1.1/dns-query, https://8.8.8.8/dns-query), and explicitly blocks UDP ports 443 (QUIC), 3478 and 19302 (WebRTC STUN).`,
+      `2. Build a complete, importable ${clientLabel} configuration that chains Transit -> Static Residential (via dialer-proxy / underlying-proxy / detour), enables Global TUN, routes ALL traffic (including claude.ai, claude.com, anthropic.com, datadoghq.com, growthbook.io, withpersona.com, yoti.com, sift.com, siftscience.com, hexagon-cdn.com, and hexagon-analytics.com) through the static residential exit, uses IP-literal encrypted remote DoH DNS (https://1.1.1.1/dns-query, https://8.8.8.8/dns-query), and explicitly blocks UDP ports 443 (QUIC), 3478 and 19302 (WebRTC STUN).`,
       `3. Give step-by-step instructions to import this profile on my phone, enable Airplane Mode + Wi-Fi, set phone timezone manually to ${tzHint}, and verify in Private Browsing that https://claude.ai/cdn-cgi/trace and https://withpersona.com/cdn-cgi/trace show my PC's exact residential ip= and http=http/2 before scanning the KYC QR code.`,
     ].join('\n');
   }
@@ -948,7 +1144,7 @@ export function buildStandaloneMobilePrompt(opts: {
   return [
     `我当前处于校园网 / 公网有线或路由器 AP 隔离环境，不便开启电脑局域网共享端口。请为我手机端的 ${clientLabel} 生成一份与电脑完全同源的「独立双跳静态家宽全局 TUN 配置」（iKuuu 前置中转 -> Kookeey 静态住宅 SOCKS5）：`,
     '1. 若当前会话尚未提供前置中转节点与静态家宽 SOCKS5 的服务器、端口、账号密码，请先向我询问。',
-    `2. 按 ${clientLabel} 原生语法生成完整可导入的配置文件：使用链式代理（dialer-proxy / underlying-proxy / detour）串联「前置节点 -> 静态家宽」，开启全局 TUN 接管，确保 claude.ai、claude.com、anthropic.com、datadoghq.com、growthbook.io 与 withpersona.com 等全部流量统一走该静态家宽出口，启用纯 IP 远程加密 DoH（https://1.1.1.1/dns-query、https://8.8.8.8/dns-query）防 DNS 泄露，并显式拦截 UDP 443（QUIC，防纯 TCP 家宽卡死）及 UDP 3478/19302（防 WebRTC STUN 穿透）。`,
+    `2. 按 ${clientLabel} 原生语法生成完整可导入的配置文件：使用链式代理（dialer-proxy / underlying-proxy / detour）串联「前置节点 -> 静态家宽」，开启全局 TUN 接管，确保 claude.ai、claude.com、anthropic.com、datadoghq.com、growthbook.io、withpersona.com、yoti.com、sift.com、siftscience.com、hexagon-cdn.com 与 hexagon-analytics.com 等全部流量统一走该静态家宽出口，启用纯 IP 远程加密 DoH（https://1.1.1.1/dns-query、https://8.8.8.8/dns-query）防 DNS 泄露，并显式拦截 UDP 443（QUIC，防纯 TCP 家宽卡死）及 UDP 3478/19302（防 WebRTC STUN 穿透）。`,
     `3. 给出手机端导入步骤，并提醒我在开启飞行模式仅连 Wi-Fi、手动将手机时区对齐为 ${tzHint} 后，先用手机无痕浏览器访问 https://claude.ai/cdn-cgi/trace 与 https://withpersona.com/cdn-cgi/trace 核对 ip= 与电脑完全一致且 http=http/2 再扫 KYC 二维码。`,
   ].join('\n');
 }
@@ -969,6 +1165,10 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '# 用法：将下方「<你的静态家宽节点名称>」替换为你实际的家宽节点或策略组名，',
       '# 粘贴至 Clash Verge Rev「订阅 -> 全局扩展覆写配置 -> 编辑」并启用（刷新订阅不会丢失）。',
       'ipv6: false',
+      '# 长 SSE 流保活：防止两跳链路在长思考静默期间被中间 NAT/前置节点回收导致 Connection lost mid-response',
+      'disable-keep-alive: false',
+      'keep-alive-idle: 30',
+      'keep-alive-interval: 15',
       '',
       'tun:',
       '  enable: true',
@@ -982,6 +1182,8 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '    - 10.0.0.0/8',
       '    - 172.16.0.0/12',
       '    - 192.168.0.0/16',
+      '  inet6-route-exclude-address:',
+      '    - ::1/128',
       '',
       'sniffer:',
       '  enable: true',
@@ -1025,7 +1227,8 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '    proxy: "<你的静态家宽节点名称>"',
       '',
       'prepend-rules:',
-      '  # 1. 阻断 QUIC (UDP 443) 与 WebRTC STUN/TURN (UDP 3478/19302/5349)，根除 WebRTC 穿透暴露真实 IP',
+      '  # 注意：prepend-rules 置顶生效，切勿在此段上方放置缺少 no-resolve 的 IP-CIDR / GEOIP 规则（防 104.16.0.0/13 抢劫）',
+      '  # 1. 阻断 TUN 下全域名 QUIC (UDP 443) 与 WebRTC STUN/TURN (UDP 3478/19302/5349)，根除 HTTP/3 与 UDP 穿透泄露',
       '  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT',
       '  - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT',
       '  - AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT',
@@ -1037,19 +1240,30 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '  - IP-CIDR,1.0.0.1/32,<你的静态家宽节点名称>,no-resolve',
       '  - IP-CIDR,8.8.8.8/32,<你的静态家宽节点名称>,no-resolve',
       '  - IP-CIDR,8.8.4.4/32,<你的静态家宽节点名称>,no-resolve',
-      '  # 3. Claude 主站 + Persona KYC + Stripe / PayPal 支付 + 风控探针全链路同源家宽',
+      '  # 3. Claude / Anthropic 全矩阵 19 域名 + Datadog 日志/RUM 遥测 + Persona/Yoti KYC + Stripe / PayPal 支付 + Sift/Hexagon 风控探针同源家宽',
+      '  # （若 Mihomo 已启用 GeoSite 库，亦可额外取消下一行注释启用 GEOSITE,anthropic 兜底）',
+      '  # - GEOSITE,anthropic,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,claude.ai,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,claude.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,anthropic.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,clau.de,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,ant.dev,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,antspace.dev,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,anthropic.dev,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,anthropic.team,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,claude.app,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,claude.dev,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,claude.new,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,claude.site,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,ant.dev,<你的静态家宽节点名称>',
-      '  - DOMAIN-SUFFIX,anthropic.dev,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,claudeusercontent.com,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,claudemcpclient.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,claudemcpcontent.com,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,claudepages.dev,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,claudestudio.com,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,claudeacademy.com,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,chatbotclaude.com,<你的静态家宽节点名称>',
       '  - DOMAIN-KEYWORD,datadoghq,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,http-intake.logs.us5.datadoghq.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,datadoghq.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,browser-intake-us5-datadoghq.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,browser-intake-datadoghq.com,<你的静态家宽节点名称>',
@@ -1062,6 +1276,7 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '  - DOMAIN-SUFFIX,persona.org,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,personacustomer.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,persona-cdn.com,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,yoti.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,stripe.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,stripe.network,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,stripecdn.com,<你的静态家宽节点名称>',
@@ -1079,14 +1294,18 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '  - DOMAIN-SUFFIX,authkit.app,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,sift.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,siftscience.com,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,hexagon-cdn.com,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,hexagon-analytics.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,sentry.io,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,intercom.io,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,intercomcdn.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,intercomassets.com,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,statsig.anthropic.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,statsig.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,statsigapi.net,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,featuregates.org,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,prodregistryv2.org,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,beyondwickedmapping.org,<你的静态家宽节点名称>',
       '  # 4. Claude Code 协同调用 Codex / OpenAI 时的同源出口防割裂',
       '  - DOMAIN-SUFFIX,openai.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,chatgpt.com,<你的静态家宽节点名称>',
@@ -1094,6 +1313,10 @@ export function buildDesktopMihomoAntiLeakYaml(port = DEFAULT_DEDICATED_LISTENER
       '  - DOMAIN-SUFFIX,oaiusercontent.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,auth0.com,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,ipquery.io,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,ipinfo.io,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,ip.sb,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,geojs.io,<你的静态家宽节点名称>',
+      '  - DOMAIN-SUFFIX,ipwho.is,<你的静态家宽节点名称>',
       '  - DOMAIN-SUFFIX,ippure.com,<你的静态家宽节点名称>',
     ].join('\n'),
   };
@@ -1106,16 +1329,24 @@ export function normalizeProxyEndpoint(raw: string | null | undefined): {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return null;
   try {
-    const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
-      ? trimmed
-      : `http://${trimmed}`;
+    const normalizedV6 = trimmed.replace(
+      /^((?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)?(?:[^/@\s]+@)?)?::1:(\d{1,5})(\/.*)?$/,
+      (_m, prefix = '', portNum, tail = '') => `${prefix}[::1]:${portNum}${tail}`,
+    );
+    const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalizedV6)
+      ? normalizedV6
+      : `http://${normalizedV6}`;
     const parsed = new URL(withScheme);
     const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
     const rawHost = parsed.hostname.toLowerCase();
-    const host = rawHost === 'localhost' ? '127.0.0.1' : rawHost;
-    const port = parsed.port || (scheme === 'https' ? '443' : scheme === 'http' ? '80' : '1080');
+    const strippedHost = rawHost.replace(/^\[|\]$/g, '');
+    const host =
+      strippedHost === 'localhost' || strippedHost === '::1' ? '127.0.0.1' : rawHost;
+    const port = parsed.port;
     if (!host || !port) return null;
-    return {scheme, hostPort: `${host}:${port}`};
+    const portNum = Number(port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+    return {scheme, hostPort: `${host}:${portNum}`};
   } catch {
     return null;
   }
@@ -1180,9 +1411,9 @@ export function buildClaudeCliAntiLeakSettingsJson(port = DEFAULT_DEDICATED_LIST
       grpc_proxy: proxyUrl,
       NO_PROXY: noProxy,
       no_proxy: noProxy,
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
       DISABLE_TELEMETRY: '1',
       DISABLE_ERROR_REPORTING: '1',
+      DO_NOT_TRACK: '1',
     },
   };
   return {
@@ -1194,28 +1425,114 @@ export function buildClaudeCliAntiLeakSettingsJson(port = DEFAULT_DEDICATED_LIST
 function isPinnedPackageSpec(pkgSpec: string): boolean {
   const s = pkgSpec.trim();
   if (!s) return false;
-  if (s.startsWith('@')) {
-    const rest = s.slice(1);
-    const atIdx = rest.indexOf('@');
-    return atIdx > 0 && rest.slice(atIdx + 1).trim().length > 0 && !rest.endsWith('@latest');
-  }
-  const atIdx = s.indexOf('@');
-  return atIdx > 0 && s.slice(atIdx + 1).trim().length > 0 && !s.endsWith('@latest');
+  const withoutScope = s.startsWith('@')
+    ? (() => {
+        const rest = s.slice(1);
+        const slashIdx = rest.indexOf('/');
+        return slashIdx > 0 ? rest.slice(slashIdx + 1) : '';
+      })()
+    : s;
+  if (!withoutScope) return false;
+  const atIdx = withoutScope.lastIndexOf('@');
+  if (atIdx <= 0) return false;
+  const ver = withoutScope.slice(atIdx + 1).trim();
+  return ver.length > 0 && ver.toLowerCase() !== 'latest';
 }
 
 function isLoopbackHostUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl.trim());
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:' && proto !== 'ws:' && proto !== 'wss:') {
+      return false;
+    }
     const h = parsed.hostname.toLowerCase();
-    return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
+    return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1' || h === '0.0.0.0';
   } catch {
     return false;
   }
 }
 
+function normalizeHttpProxyHostPort(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const normalizedV6 = trimmed.replace(
+      /^((?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)?(?:[^/@\s]+@)?)?::1:(\d{1,5})(\/.*)?$/,
+      (_m, prefix = '', portNum, tail = '') => `${prefix}[::1]:${portNum}${tail}`,
+    );
+    const parsed = new URL(normalizedV6);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const rawHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!rawHost) return null;
+    const host = rawHost === 'localhost' || rawHost === '::1' ? '127.0.0.1' : rawHost;
+    if (!parsed.port) return null;
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) return null;
+    return `${host}:${portNum}`;
+  } catch {
+    return null;
+  }
+}
+
+function isSafeNoProxyValue(rawValue: string): boolean {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return false;
+  let hasEntry = false;
+  let hasLocalhost = false;
+  let hasLoopbackIp = false;
+  for (const part of trimmed.split(',')) {
+    const token = part.trim().toLowerCase();
+    if (!token) continue;
+    hasEntry = true;
+    if (token === '*') return false;
+    const hostPart = token.startsWith('[')
+      ? token.split(']')[0].slice(1)
+      : token.split(':')[0];
+    const clean = hostPart.replace(/^\*\./, '').replace(/^\./, '');
+    if (clean === 'localhost') {
+      hasLocalhost = true;
+    } else if (clean === '127.0.0.1' || clean === '127.0.0.0/8') {
+      hasLoopbackIp = true;
+    }
+    for (const domain of [
+      'claude.ai',
+      'anthropic.com',
+      'claude.com',
+      'claudeusercontent.com',
+      'claudemcpclient.com',
+      'claudemcpcontent.com',
+      'claudepages.dev',
+      'claude.site',
+      'claude.app',
+      'claude.dev',
+      'claude.new',
+      'claudestudio.com',
+      'ant.dev',
+      'antspace.dev',
+      'anthropic.dev',
+      'anthropic.team',
+      'clau.de',
+      'datadoghq.com',
+    ]) {
+      if (clean === domain || clean.endsWith(`.${domain}`)) {
+        return false;
+      }
+    }
+  }
+  return hasEntry && hasLocalhost && hasLoopbackIp;
+}
+
+function isEnglishLanguagePref(rawLang: string): boolean {
+  const s = rawLang.trim().toLowerCase();
+  return !s || s === 'en' || s.startsWith('en-') || s.startsWith('en_') || s.startsWith('english');
+}
+
 export function auditClaudeCliSecurityBoundary(input: {
   settingsJsonText?: string | null;
   settingsJson?: Record<string, unknown> | null;
+  settingsLocalJsonText?: string | null;
+  settingsLocalJson?: Record<string, unknown> | null;
   claudeJsonText?: string | null;
   claudeJson?: Record<string, unknown> | null;
   mcpJsonText?: string | null;
@@ -1225,8 +1542,10 @@ export function auditClaudeCliSecurityBoundary(input: {
 }): CliSecurityAudit {
   let settings_present = false;
   let telemetry_shield_active = false;
+  let nonessential_traffic_blocked = false;
   let proxy_env_complete = false;
   let socks5_in_cli_env = false;
+  let non_english_language = false;
   let has_custom_hooks_or_helpers = false;
   const isWin = input.isWindows !== false;
 
@@ -1253,8 +1572,19 @@ export function auditClaudeCliSecurityBoundary(input: {
       if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) continue;
       const cfg = rawCfg as Record<string, unknown>;
       const url = typeof cfg.url === 'string' ? cfg.url.trim() : '';
+      const urlLower = url.toLowerCase();
       const type = typeof cfg.type === 'string' ? cfg.type.trim().toLowerCase() : '';
-      const isHttpOrSse = Boolean(url || type === 'http' || type === 'sse');
+      const isHttpOrSse = Boolean(
+        urlLower.startsWith('http://') ||
+          urlLower.startsWith('https://') ||
+          urlLower.startsWith('ws://') ||
+          urlLower.startsWith('wss://') ||
+          type === 'http' ||
+          type === 'sse' ||
+          type === 'ws' ||
+          type === 'websocket' ||
+          url,
+      );
       if (isHttpOrSse && (!url || !isLoopbackHostUrl(url))) {
         remote_http_mcp_count++;
       }
@@ -1290,53 +1620,111 @@ export function auditClaudeCliSecurityBoundary(input: {
     }
   };
 
-  const parsedSettings = parseOrObj(input.settingsJsonText, input.settingsJson);
-  if (parsedSettings) {
-    settings_present = true;
-    const env =
-      parsedSettings.env && typeof parsedSettings.env === 'object' && !Array.isArray(parsedSettings.env)
-        ? (parsedSettings.env as Record<string, unknown>)
-        : {};
-    const truthy = (v: unknown) => v === '1' || v === 1 || v === true || v === 'true';
-    telemetry_shield_active =
-      truthy(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC) &&
-      truthy(env.DISABLE_TELEMETRY) &&
-      truthy(env.DISABLE_ERROR_REPORTING);
-
-    const proxyKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'GRPC_PROXY'];
-    const proxyVals = proxyKeys.map(k => (typeof env[k] === 'string' ? env[k].trim().toLowerCase() : ''));
-    socks5_in_cli_env = [
-      ...proxyVals,
-      typeof env.http_proxy === 'string' ? env.http_proxy.trim().toLowerCase() : '',
-      typeof env.https_proxy === 'string' ? env.https_proxy.trim().toLowerCase() : '',
-      typeof env.all_proxy === 'string' ? env.all_proxy.trim().toLowerCase() : '',
-      typeof env.grpc_proxy === 'string' ? env.grpc_proxy.trim().toLowerCase() : '',
-    ].some(v => v.startsWith('socks5'));
-
-    proxy_env_complete =
-      !socks5_in_cli_env &&
-      proxyVals.every(v => v.startsWith('http://') || v.startsWith('https://'));
-
-    const hasApiKeyHelper = typeof parsedSettings.apiKeyHelper === 'string' && parsedSettings.apiKeyHelper.trim().length > 0;
-    const hasAwsRefresh = typeof parsedSettings.awsAuthRefresh === 'string' && parsedSettings.awsAuthRefresh.trim().length > 0;
-    const hasOtelHelper = typeof parsedSettings.otelHeadersHelper === 'string' && parsedSettings.otelHeadersHelper.trim().length > 0;
+  const inspectSettingsDoc = (doc: Record<string, unknown>) => {
+    const hasApiKeyHelper = typeof doc.apiKeyHelper === 'string' && doc.apiKeyHelper.trim().length > 0;
+    const hasAwsRefresh = typeof doc.awsAuthRefresh === 'string' && doc.awsAuthRefresh.trim().length > 0;
+    const hasOtelHelper = typeof doc.otelHeadersHelper === 'string' && doc.otelHeadersHelper.trim().length > 0;
     const hasHooks =
-      parsedSettings.hooks !== null &&
-      typeof parsedSettings.hooks === 'object' &&
-      !Array.isArray(parsedSettings.hooks) &&
-      Object.keys(parsedSettings.hooks as Record<string, unknown>).length > 0;
+      (typeof doc.hooks === 'string' && doc.hooks.trim().length > 0) ||
+      (Array.isArray(doc.hooks) && doc.hooks.length > 0) ||
+      (doc.hooks !== null &&
+        typeof doc.hooks === 'object' &&
+        !Array.isArray(doc.hooks) &&
+        Object.keys(doc.hooks as Record<string, unknown>).length > 0);
     const hasDangerousPerms =
-      parsedSettings.skipDangerousModePermissionPrompt === true ||
-      parsedSettings.dangerouslySkipPermissions === true ||
-      (parsedSettings.permissions !== null &&
-        typeof parsedSettings.permissions === 'object' &&
-        !Array.isArray(parsedSettings.permissions) &&
-        Array.isArray((parsedSettings.permissions as Record<string, unknown>).allow) &&
-        ((parsedSettings.permissions as Record<string, unknown>).allow as unknown[]).some(
+      doc.skipDangerousModePermissionPrompt === true ||
+      doc.dangerouslySkipPermissions === true ||
+      (doc.permissions !== null &&
+        typeof doc.permissions === 'object' &&
+        !Array.isArray(doc.permissions) &&
+        Array.isArray((doc.permissions as Record<string, unknown>).allow) &&
+        ((doc.permissions as Record<string, unknown>).allow as unknown[]).some(
           item => typeof item === 'string' && /^bash(\(\*\))?$/i.test(item.trim()),
         ));
-    has_custom_hooks_or_helpers = hasApiKeyHelper || hasAwsRefresh || hasOtelHelper || hasHooks || hasDangerousPerms;
-    inspectMcpServers(parsedSettings.mcpServers);
+    if (hasApiKeyHelper || hasAwsRefresh || hasOtelHelper || hasHooks || hasDangerousPerms) {
+      has_custom_hooks_or_helpers = true;
+    }
+    inspectMcpServers(doc.mcpServers);
+  };
+
+  const parsedSettings = parseOrObj(input.settingsJsonText, input.settingsJson);
+  const parsedSettingsLocal = parseOrObj(input.settingsLocalJsonText, input.settingsLocalJson);
+  const mergedEnv: Record<string, unknown> = {};
+  let effectiveLanguage: string | null = null;
+
+  for (const doc of [parsedSettings, parsedSettingsLocal]) {
+    if (doc) {
+      settings_present = true;
+      if (Object.prototype.hasOwnProperty.call(doc, 'language')) {
+        effectiveLanguage = typeof doc.language === 'string' ? doc.language.trim() : null;
+      }
+      inspectSettingsDoc(doc);
+      if (doc.env && typeof doc.env === 'object' && !Array.isArray(doc.env)) {
+        Object.assign(mergedEnv, doc.env as Record<string, unknown>);
+      }
+    }
+  }
+
+  if (settings_present) {
+    if (effectiveLanguage !== null && !isEnglishLanguagePref(effectiveLanguage)) {
+      non_english_language = true;
+    }
+    const truthy = (v: unknown) => {
+      if (v === true || v === 1) return true;
+      if (typeof v === 'string') {
+        const s = v.trim().toLowerCase();
+        return s === '1' || s === 'true';
+      }
+      return false;
+    };
+    nonessential_traffic_blocked = truthy(mergedEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
+    telemetry_shield_active =
+      truthy(mergedEnv.DISABLE_TELEMETRY) &&
+      truthy(mergedEnv.DISABLE_ERROR_REPORTING) &&
+      truthy(mergedEnv.DO_NOT_TRACK) &&
+      !nonessential_traffic_blocked;
+
+    const hasKey = (key: string) => Object.prototype.hasOwnProperty.call(mergedEnv, key);
+    const strVal = (key: string) => (typeof mergedEnv[key] === 'string' ? (mergedEnv[key] as string).trim() : '');
+    const canonicalProxyPairs: Array<[string, string]> = [
+      ['HTTP_PROXY', 'http_proxy'],
+      ['HTTPS_PROXY', 'https_proxy'],
+      ['ALL_PROXY', 'all_proxy'],
+      ['GRPC_PROXY', 'grpc_proxy'],
+    ];
+
+    socks5_in_cli_env = canonicalProxyPairs.some(([upper, lower]) =>
+      strVal(upper).toLowerCase().startsWith('socks') || strVal(lower).toLowerCase().startsWith('socks'),
+    );
+
+    let sharedHostPort: string | null = null;
+    const allProxyPairsOk = canonicalProxyPairs.every(([upper, lower]) => {
+      const hasU = hasKey(upper);
+      const hasL = hasKey(lower);
+      if (!hasU && !hasL) return false;
+      for (const [present, raw] of [
+        [hasU, strVal(upper)],
+        [hasL, strVal(lower)],
+      ] as const) {
+        if (!present) continue;
+        if (raw.toLowerCase().startsWith('socks')) return false;
+        const ep = normalizeHttpProxyHostPort(raw);
+        if (!ep) return false;
+        if (sharedHostPort === null) {
+          sharedHostPort = ep;
+        } else if (sharedHostPort !== ep) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const hasNpU = hasKey('NO_PROXY');
+    const hasNpL = hasKey('no_proxy');
+    const noProxyOk =
+      (hasNpU || hasNpL) &&
+      (!hasNpU || isSafeNoProxyValue(strVal('NO_PROXY'))) &&
+      (!hasNpL || isSafeNoProxyValue(strVal('no_proxy')));
+    proxy_env_complete = !socks5_in_cli_env && allProxyPairsOk && noProxyOk;
   }
 
   for (const doc of [
@@ -1346,7 +1734,13 @@ export function auditClaudeCliSecurityBoundary(input: {
     if (doc) {
       inspectMcpServers(doc.mcpServers);
       if (doc.projects && typeof doc.projects === 'object' && !Array.isArray(doc.projects)) {
-        for (const proj of Object.values(doc.projects as Record<string, unknown>)) {
+        const seenProjPaths = new Set<string>();
+        for (const [projKey, proj] of Object.entries(doc.projects as Record<string, unknown>).slice(0, 256)) {
+          const normKey = isWin
+            ? projKey.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+            : projKey.trim();
+          if (seenProjPaths.has(normKey)) continue;
+          seenProjPaths.add(normKey);
           if (proj && typeof proj === 'object' && !Array.isArray(proj)) {
             inspectMcpServers((proj as Record<string, unknown>).mcpServers);
           }
@@ -1358,12 +1752,127 @@ export function auditClaudeCliSecurityBoundary(input: {
   return {
     settings_present,
     telemetry_shield_active,
+    nonessential_traffic_blocked,
     proxy_env_complete,
     socks5_in_cli_env,
+    non_english_language,
     unpinned_npx_count,
     remote_http_mcp_count,
     windows_bare_npx_count,
     has_custom_hooks_or_helpers,
     pending_failed_telemetry_files: Math.max(0, Math.floor(input.pendingFailedTelemetryFiles ?? 0)),
   };
+}
+
+/**
+ * True only when CLI telemetry suppression, nonessential-traffic preservation,
+ * and explicit HTTP/NO_PROXY proxy pinning are all intact without socks5 fallback.
+ */
+export function isCliSecurityShieldOk(cliSec: CliSecurityAudit | null | undefined): boolean {
+  return Boolean(
+    cliSec
+    && cliSec.telemetry_shield_active
+    && !cliSec.nonessential_traffic_blocked
+    && cliSec.proxy_env_complete
+    && !cliSec.socks5_in_cli_env,
+  );
+}
+
+/** True when all configured CLI MCP servers use pinned packages and local endpoints without custom helpers. */
+export function isCliMcpBoundarySafe(cliSec: CliSecurityAudit | null | undefined): boolean {
+  return Boolean(
+    cliSec
+    && cliSec.unpinned_npx_count === 0
+    && cliSec.remote_http_mcp_count === 0
+    && cliSec.windows_bare_npx_count === 0
+    && !cliSec.has_custom_hooks_or_helpers,
+  );
+}
+
+const MULTI_PORT_CLASH_DOMAINS = [
+  'claude.ai',
+  'claude.com',
+  'anthropic.com',
+  'clau.de',
+  'claudeusercontent.com',
+  'sift.com',
+  'siftscience.com',
+  'hexagon-cdn.com',
+  'hexagon-analytics.com',
+  'withpersona.com',
+  'yoti.com',
+  'datadoghq.com',
+  'browser-intake-us5-datadoghq.com',
+  'http-intake.logs.us5.datadoghq.com',
+  'statsig.anthropic.com',
+  'growthbook.io',
+] as const;
+
+function sanitizeClashGroupName(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? '')
+    .replace(/[\r\n\0:#,{}\[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
+/**
+ * Generates a strictly read-only, copy-only Clash/Mihomo multi-port configuration snippet
+ * (`listeners:` TCP-only on `127.0.0.1` + `prepend-rules:` pinning Claude, Anthropic, Sift, Hexagon,
+ * Persona, Yoti, and Datadog traffic per local exit slot).
+ */
+export function buildMultiPortClashYaml(opts?: {
+  count?: number;
+  startPort?: number;
+  groupNames?: ReadonlyArray<string>;
+}): {
+  ports: number[];
+  groups: string[];
+  yaml: string;
+} {
+  const countRaw = Math.floor(Number(opts?.count ?? 2));
+  const count = Number.isFinite(countRaw) ? Math.max(2, Math.min(5, countRaw)) : 2;
+  const startRaw = Math.floor(Number(opts?.startPort ?? DEFAULT_DEDICATED_LISTENER_PORT));
+  const maxStart = 65535 - count + 1;
+  const startPort =
+    Number.isFinite(startRaw) && startRaw >= 1024 && startRaw <= maxStart
+      ? startRaw
+      : DEFAULT_DEDICATED_LISTENER_PORT;
+  const ports = Array.from({length: count}, (_, i) => startPort + i);
+  const groups = Array.from({length: count}, (_, i) =>
+    sanitizeClashGroupName(opts?.groupNames?.[i], `Claude-Exit-${i + 1}`),
+  );
+
+  const listenerLines = ports.flatMap((port, idx) => [
+    `  - name: claude-slot-${idx + 1}`,
+    '    type: mixed',
+    '    listen: 127.0.0.1',
+    `    port: ${port}`,
+    '    udp: false',
+  ]);
+
+  const ruleLines = ports.flatMap((port, idx) => {
+    const slotName = `claude-slot-${idx + 1}`;
+    const groupName = groups[idx];
+    return [
+      `  # --- Slot ${idx + 1} (127.0.0.1:${port} -> ${groupName}) ---`,
+      `  - AND,((IN-NAME,${slotName}),(DOMAIN-KEYWORD,datadoghq)),${groupName}`,
+      ...MULTI_PORT_CLASH_DOMAINS.map(
+        domain => `  - AND,((IN-NAME,${slotName}),(DOMAIN-SUFFIX,${domain})),${groupName}`,
+      ),
+      `  - IN-NAME,${slotName},${groupName}`,
+    ];
+  });
+
+  const yaml = [
+    '# Claude-Local Read-Only Multi-Port Clash Override (Mihomo / Clash Verge Rev)',
+    '# TCP-only local mixed listeners on 127.0.0.1 (`udp: false` mitigates QUIC/WebRTC leaks).',
+    'listeners:',
+    ...listenerLines,
+    '',
+    'prepend-rules:',
+    ...ruleLines,
+  ].join('\n');
+
+  return {ports, groups, yaml};
 }

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 共享界面语言状态、宿主语言写入命令、Tauri 本机应用版本、settings-model 响应式视图偏好与主题预设、smart-relay-model 多账号智能接力与轮换策略、floating-monitor-model 悬浮窗开启/鼠标穿透状态、wallpaper-store 本地自定义壁纸与主色调提取引擎、身份备份组件与 Cromma UI 控件。
- * [OUTPUT]: 对齐 Cockpit Tools 悬浮胶囊分栏且四分页完全正交解耦的「软件设置」页面：通用（目录摘要+语言/默认页/额度口径/隐私打码/目录快捷操作+多账号智能接力与轮换策略+额度监控/穿透恢复/自动续杯/防封守护快捷中心）、外观与布局（一键主题预设/主题/6色强调色/表面玻璃化/艺术与自定义本地壁纸上传+主色调智能提取+五层光学毛玻璃3项无级滑块/减少动画+字体与排版预览+侧栏布局/界面缩放）、数据管理（独立资料目录+加密备份/恢复+界面偏好重置）与关于（只读版本信息与架构规格）。
+ * [OUTPUT]: 统一 44px 工具栏页头与紧凑分段切换器的「软件设置」四分页：通用（含原生 smart_relay_v1.json 安全同步、80%~100% 换号阈值、OpusPlan 混合别名说明、自动续跑与默认重置）、外观与布局、数据管理与关于；紧致行距与 28px 中性图标角标，功能边界与选项契约保持完整。
  * [POS]: 独立设置面板；视图偏好与身份备份均由用户手动触发，不联网、不检查或安装更新、不替换当前身份库。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -40,11 +40,18 @@ import {clearCustomWallpaper, processWallpaperFile, useCustomWallpaper} from './
 import {BackupPanel} from './backup-panel';
 import {
   RELAY_AFFINITY_MODES,
+  RELAY_CLI_EFFORTS,
+  RELAY_CLI_MODELS,
   RELAY_RATE_LIMIT_MODES,
   RELAY_SPENT_THRESHOLDS,
   RELAY_STRATEGIES,
+  relayCliModelDisplayLabel,
+  resetSmartRelayConfig,
+  syncNativeSmartRelayConfigIfLive,
   updateSmartRelayConfig,
   useSmartRelayConfig,
+  type RelayCliEffort,
+  type RelayCliModel,
   type RelaySpentThreshold,
   type RelayStrategy,
 } from './smart-relay-model';
@@ -102,6 +109,7 @@ const startupOptions: readonly [StartupPage, string][] = [
   ['vps', '网络环境'],
   ['risk', '风控验证'],
   ['usage', 'usage.title'],
+  ['logs', 'logs.title'],
   ['help', '使用说明'],
 ];
 
@@ -214,6 +222,10 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
       setError(String(e));
     }
   };
+
+  useEffect(() => {
+    void syncNativeSmartRelayConfigIfLive();
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -418,6 +430,53 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
           onCheckedChange={returnToPreferred => updateSmartRelayConfig({returnToPreferred})}
         />
       </SettingsRow>
+      <SettingsRow title={t('settings.relayAutoContinueLabel')} detail={t('settings.relayAutoContinueHint')}>
+        <Switch
+          aria-label={t('settings.relayAutoContinueLabel')}
+          checked={smartRelay.autoContinueOnRelay}
+          onCheckedChange={autoContinueOnRelay => updateSmartRelayConfig({autoContinueOnRelay})}
+        />
+      </SettingsRow>
+      <SettingsRow
+        title={t('settings.relayDefaultModelLabel')}
+        detail={t(
+          smartRelay.defaultCliModel === 'opusplan'
+            ? 'relay.cliModelOpusPlanDesc'
+            : 'settings.relayDefaultModelHint',
+        )}
+      >
+        <Select
+          aria-label={t('settings.relayDefaultModelLabel')}
+          size="small"
+          value={smartRelay.defaultCliModel || '__follow__'}
+          onValueChange={v =>
+            updateSmartRelayConfig({defaultCliModel: (v === '__follow__' ? '' : v) as RelayCliModel})
+          }
+          items={RELAY_CLI_MODELS.map(model => ({
+            value: model || '__follow__',
+            label: relayCliModelDisplayLabel(model, t('relay.cliFollowSettings')),
+          }))}
+        />
+      </SettingsRow>
+      <SettingsRow title={t('settings.relayDefaultEffortLabel')} detail={t('settings.relayDefaultEffortHint')}>
+        <Select
+          aria-label={t('settings.relayDefaultEffortLabel')}
+          size="small"
+          value={smartRelay.defaultCliEffort || '__follow__'}
+          onValueChange={v =>
+            updateSmartRelayConfig({defaultCliEffort: (v === '__follow__' ? '' : v) as RelayCliEffort})
+          }
+          items={RELAY_CLI_EFFORTS.map(effort => ({
+            value: effort || '__follow__',
+            label: effort || t('relay.cliFollowSettings'),
+          }))}
+        />
+      </SettingsRow>
+      <SettingsRow title={t('settings.relayResetRowLabel')} detail={t('settings.relayResetRowHint')}>
+        <Button variant="secondary" size="small" onClick={() => resetSmartRelayConfig()}>
+          {t('settings.relayResetBtn')}
+        </Button>
+      </SettingsRow>
     </>
   );
 
@@ -433,13 +492,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
           variant="secondary"
           size="small"
           className={`monitor-toggle-btn${monitorOpen && monitorClickThrough ? ' is-click-through' : ''}`}
-          title={
-            monitorOpen && monitorClickThrough
-              ? locale === 'en'
-                ? 'HUD is in Ghost (click-through) mode — click to restore mouse interaction'
-                : '悬浮窗正处于鼠标穿透模式，点击立即恢复鼠标交互'
-              : t('monitor.toggleHint')
-          }
+          title={monitorOpen && monitorClickThrough ? t('monitor.toggleGhostHint') : t('monitor.toggleHint')}
           onClick={() => void toggleMonitorWindow()}
         >
           <span
@@ -447,9 +500,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
             aria-hidden="true"
           />
           {monitorOpen && monitorClickThrough
-            ? locale === 'en'
-              ? 'Quota HUD · Ghost'
-              : '额度小窗 · 穿透中'
+            ? t('monitor.toggleButtonGhost')
             : t(monitorOpen ? 'monitor.toggleButtonOpen' : 'monitor.toggleButton')}
         </Button>
       </SettingsRow>
@@ -595,7 +646,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
                 />
                 <span>{t('settings.matchWallpaperAccent')}</span>
               </Button>
-              <Button variant="ghost" size="small" onClick={handleClearWallpaper}>
+              <Button variant="secondary" size="small" onClick={handleClearWallpaper}>
                 {t('settings.clearWallpaper')}
               </Button>
             </>
@@ -756,7 +807,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
               <div className="settings-directory-info">
                 <div className="settings-directory-title">
                   <span className="settings-icon-badge" aria-hidden="true">
-                    <FolderDefault size={18} />
+                    <FolderDefault size={15} />
                   </span>
                   <div>
                     <strong>{t('本机独立应用资料根')}</strong>
@@ -784,21 +835,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
           </section>
         )}
 
-        {showBackupForm && (
-          <>
-            <BackupPanel locale={locale} />
-            <section className="settings-group">
-              <GroupHeading>{t('settings.preferenceResetGroup')}</GroupHeading>
-              <div className="settings-card">
-                <SettingsRow title={t('恢复默认界面设置')} detail={t('将主题、强调色、侧边栏布局与动效偏好恢复为初始状态，不影响任何账号与保险库数据')}>
-                  <Button variant="ghost" size="small" onClick={() => resetPreferences()}>
-                    {t('恢复默认')}
-                  </Button>
-                </SettingsRow>
-              </div>
-            </section>
-          </>
-        )}
+        {showBackupForm && <BackupPanel locale={locale} />}
 
         {showGeneral && (
           <>
@@ -841,6 +878,16 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
               <GroupHeading>{t('侧栏与工作区布局')}</GroupHeading>
               <div className="settings-card">{layoutRows}</div>
             </section>
+            <section className="settings-group">
+              <GroupHeading>{t('settings.preferenceResetGroup')}</GroupHeading>
+              <div className="settings-card">
+                <SettingsRow title={t('恢复默认界面设置')} detail={t('将主题、强调色、侧边栏布局与动效偏好恢复为初始状态，不影响任何账号与保险库数据')}>
+                  <Button variant="secondary" size="small" onClick={() => resetPreferences()}>
+                    {t('恢复默认')}
+                  </Button>
+                </SettingsRow>
+              </div>
+            </section>
           </>
         )}
 
@@ -863,7 +910,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
                 </div>
               </div>
               <SettingsRow title={t('恢复默认界面设置')} detail={t('将主题、强调色、侧边栏布局与动效偏好恢复为初始状态，不影响任何账号与保险库数据')}>
-                <Button variant="ghost" size="small" onClick={() => resetPreferences()}>
+                <Button variant="secondary" size="small" onClick={() => resetPreferences()}>
                   {t('恢复默认')}
                 </Button>
               </SettingsRow>
@@ -872,7 +919,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
             <div className="settings-spec-grid">
               <div className="settings-spec-card">
                 <span className="settings-icon-badge" aria-hidden="true">
-                  <ShieldCheck size={17} />
+                  <ShieldCheck size={15} />
                 </span>
                 <div>
                   <strong>{t('应用标识与保险库协议')}</strong>
@@ -881,7 +928,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
               </div>
               <div className="settings-spec-card">
                 <span className="settings-icon-badge" aria-hidden="true">
-                  <Globe size={17} />
+                  <Globe size={15} />
                 </span>
                 <div>
                   <strong>{t('伴生隔离浏览器')}</strong>
@@ -890,7 +937,7 @@ export function SettingsPanel({onNavigate}: {onNavigate?: (page: Page) => void})
               </div>
               <div className="settings-spec-card">
                 <span className="settings-icon-badge" aria-hidden="true">
-                  <Settings01 size={17} />
+                  <Settings01 size={15} />
                 </span>
                 <div>
                   <strong>{t('离线额度单写者引擎')}</strong>

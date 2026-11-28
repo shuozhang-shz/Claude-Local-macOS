@@ -1,13 +1,12 @@
 {
   "name": "claude-local",
-  "version": "0.3.1",
+  "version": "0.4.5",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "build:macos": "python3 scripts/build_macos.py",
-    "package:browser:macos": "python3 scripts/package_browser_macos.py",
+    "build:macos": "tauri build --target aarch64-apple-darwin --features custom-protocol",
     "build:windows": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-share.ps1",
     "tauri": "tauri",
     "test": "bun test",

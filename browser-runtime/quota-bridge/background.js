@@ -1,4 +1,4 @@
-// [INPUT]: Explicit local pairing ticket, bounded Claude account/org candidates, and projected metadata.
+// [INPUT]: Explicit local pairing ticket, bounded Claude account/org candidates, and projected metadata (subscription, usage, optional kyc_status).
 // [OUTPUT]: One nonce/tab-bound callback after fingerprint matching, or an allowlisted failure with no account payload.
 // [POS]: Fixed MV3 bridge service worker; fingerprint stays in session storage and never reaches claude.ai.
 "use strict";
@@ -122,8 +122,34 @@ function projectSnapshot(snapshot, selected) {
     account_uuid: selected.account_uuid,
     organization_uuid: selected.organization_uuid
   };
-  const nextChargeDate = snapshot.subscription_details?.next_charge_date;
-  if (typeof nextChargeDate === "string") safe.subscription_details = { next_charge_date: nextChargeDate };
+  const details = snapshot.subscription_details;
+  if (details && typeof details === "object" && !Array.isArray(details)) {
+    const projectedDetails = {};
+    if (typeof details.cancel_at_period_end === "boolean") {
+      projectedDetails.cancel_at_period_end = details.cancel_at_period_end;
+    }
+    for (const key of [
+      "next_charge_date",
+      "canceled_at",
+      "cancelled_at",
+      "ends_at",
+      "cancel_at",
+      "current_period_end",
+      "access_until"
+    ]) {
+      const value = details[key];
+      if (typeof value === "string" && value.trim() && value.length <= 128) {
+        projectedDetails[key] = value.trim();
+      }
+    }
+    if (Object.keys(projectedDetails).length > 0) {
+      safe.subscription_details = projectedDetails;
+    }
+  }
+  const projectedKyc = projectKycStatus(snapshot.kyc_status);
+  if (projectedKyc) {
+    safe.kyc_status = projectedKyc;
+  }
   const cedar = snapshot.usage?.cedar_ember;
   if (cedar && typeof cedar === "object") {
     const projected = {};
@@ -136,12 +162,52 @@ function projectSnapshot(snapshot, selected) {
     }));
     safe.usage = { cedar_ember: projected };
   }
-  for (const name of ["five_hour", "seven_day"]) {
+  if (snapshot.usage && snapshot.usage.five_hour === null) {
+    safe.usage ??= {};
+    safe.usage.five_hour = null;
+  }
+  for (const name of ["five_hour", "seven_day", "seven_day_fable", "seven_day_opus", "seven_day_sonnet"]) {
     const window = snapshot.usage?.[name];
     if (window && typeof window === "object" && !Array.isArray(window)) {
       safe.usage ??= {};
       safe.usage[name] = { utilization: window.utilization, resets_at: window.resets_at };
     }
   }
+  if (Array.isArray(snapshot.usage?.limits)) {
+    const projectedLimits = snapshot.usage.limits
+      .filter((item) => item && typeof item === "object" && !Array.isArray(item) && item.kind === "weekly_scoped")
+      .slice(0, 32)
+      .map((item) => {
+        const model = item.scope?.model;
+        const safeModel = model && typeof model === "object" && !Array.isArray(model)
+          ? {
+              ...(typeof model.id === "string" ? { id: model.id.slice(0, 128) } : {}),
+              ...(typeof model.display_name === "string" ? { display_name: model.display_name.slice(0, 128) } : {})
+            }
+          : undefined;
+        return {
+          kind: "weekly_scoped",
+          utilization: item.utilization,
+          resets_at: item.resets_at,
+          ...(safeModel && Object.keys(safeModel).length > 0 ? { scope: { model: safeModel } } : {})
+        };
+      });
+    if (projectedLimits.length > 0) {
+      safe.usage ??= {};
+      safe.usage.limits = projectedLimits;
+    }
+  }
   return safe;
+}
+
+function projectKycStatus(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const status = typeof raw.status === "string" ? raw.status.trim().toLowerCase() : "";
+  if (!status || status.length > 32) return undefined;
+  const rawKind = typeof raw.check_kind === "string" ? raw.check_kind.trim().toLowerCase() : "";
+  const check_kind = /^[a-z0-9_-]{1,32}$/.test(rawKind) ? rawKind : undefined;
+  return {
+    status,
+    ...(check_kind ? { check_kind } : {})
+  };
 }

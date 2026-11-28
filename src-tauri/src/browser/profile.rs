@@ -1,5 +1,5 @@
 // [INPUT]: 宿主独立资料目录、原生进程核验、本人目录继承权限补齐、Unix 所有权/权限元数据与已验证配置。
-// [OUTPUT]: 浏览资料占用保护、窄范围 Preferences 更新、缓存/登录数据清理及全资料重置。
+// [OUTPUT]: 浏览资料占用保护、窄范围 Preferences/Local State 更新（禁用网络预测与内置 DoH）、缓存/登录数据清理及全资料重置。
 // [POS]: 文件边界；常规清理遍历固定位置，全清理枚举并清空独立资料目录，拒绝链接，不生成备份。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 #[cfg(target_os = "linux")]
@@ -61,22 +61,54 @@ pub fn check_path(root: &Path, path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+static WRITE_JSON_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    use std::io::Write;
     let root = path.parent().ok_or("配置目录无效。")?;
     check_path(root, path)?;
     fs::create_dir_all(root).map_err(|_| "无法创建浏览器目录。")?;
     let _ = crate::identities::private::ensure_owner_dacl(root);
-    let temp = path.with_extension("pending");
+    let seq = WRITE_JSON_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let temp = root.join(format!(
+        ".{stem}.{}.{nanos}.{seq}.pending",
+        std::process::id()
+    ));
     check_path(root, &temp)?;
     let data = serde_json::to_vec_pretty(value).map_err(|_| "配置编码失败。")?;
-    fs::write(&temp, data).map_err(|_| "配置写入失败。")?;
-    #[cfg(unix)]
-    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
-        .map_err(|_| "配置权限设置失败。")?;
+    let write_result = (|| -> Result<(), String> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp).map_err(|_| "配置写入失败。")?;
+        file.write_all(&data).map_err(|_| "配置写入失败。")?;
+        #[cfg(unix)]
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
+            .map_err(|_| "配置权限设置失败。")?;
+        file.sync_all().map_err(|_| "配置写入失败。")?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
     if fs::rename(&temp, path).is_err() {
         let _ = fs::remove_file(&temp);
         return Err("配置保存失败。".into());
     }
+    crate::identities::private::sync_parent(path);
     Ok(())
 }
 pub fn preferences(
@@ -100,6 +132,7 @@ pub fn preferences(
         "/intl",
         "/webrtc",
         "/dns_prefetching",
+        "/net",
         "/profile",
         "/profile/default_content_setting_values",
         "/profile/content_settings",
@@ -117,6 +150,7 @@ pub fn preferences(
     data["intl"]["accept_languages"] = json!(super::config::accept_languages(&lang));
     data["intl"]["selected_languages"] = data["intl"]["accept_languages"].clone();
     data["dns_prefetching"]["enabled"] = json!(false);
+    data["net"]["network_prediction_options"] = json!(2);
     data["webrtc"]["ip_handling_policy"] = json!("disable_non_proxied_udp");
     data["webrtc"]["multiple_routes_enabled"] = json!(false);
     data["webrtc"]["nonproxied_udp_enabled"] = json!(false);
@@ -126,6 +160,31 @@ pub fn preferences(
         json!({"approximate":2,"precise":2});
     data["profile"]["content_settings"]["exceptions"]["geolocation"] = json!({});
     data["profile"]["content_settings"]["exceptions"]["geolocation_with_options"] = json!({});
+    write_json(&path, &data)?;
+    disable_local_state_doh(profile)
+}
+
+fn disable_local_state_doh(profile: &Path) -> Result<(), String> {
+    let path = profile.join("Local State");
+    check_path(profile, &path)?;
+    let mut data: Value = match fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|_| "Local State 损坏，未覆盖原文件。".to_string())?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(_) => return Err("无法读取 Local State。".into()),
+    };
+    if !data.is_object() {
+        return Err("Local State 格式错误。".into());
+    }
+    if data
+        .pointer("/dns_over_https")
+        .map(|v| !v.is_object() && !v.is_null())
+        .unwrap_or(false)
+    {
+        return Err("Local State 字段格式错误，未修改原文件。".into());
+    }
+    data["dns_over_https"]["mode"] = json!("off");
     write_json(&path, &data)
 }
 pub const CACHE: &[&str] = &[

@@ -1,12 +1,22 @@
-// [INPUT]: 冻结的显式代理、ipwho.is/ipapi.co 地理信息、可选固定 IPQuery 分类与版本化浏览器观测。
-// [OUTPUT]: 同 IP 布尔分类/受控失败诊断、本机与网页上报平台/CPU对比、去重有界 WebRTC 原因/耗时与探针核验；缺少观测保持 pending。
+// [INPUT]: 冻结的显式代理（SOCKS 自动升级 socks5h/socks4a 锁远程 DNS）、多源 HTTPS 地理服务（ipquery.io / ipinfo.io / api.ip.sb / get.geojs.io / ipwho.is）、可选固定 IPQuery 分类、Cloudflare trace 轻量国家探针与版本化浏览器观测。
+// [OUTPUT]: 多信号住宅宽带 ISP / IDC 机房 ASN+关键词分类（含 RCN/Astound AS6079 等北美及主流地区家宽识别与机房硬阻断优先）、多源故障备援与同源限流去重、同 IP 布尔分类/受控失败诊断、轻量出口国家与 IP 探针（probe_exit_trace）、本机与网页上报平台/CPU对比、去重有界 WebRTC 原因/耗时与探针核验；缺少观测保持 pending。
 // [POS]: 环境核验边界；WebRTC 仅为无 STUN 本地候选观察，不证明 DNS 或公网 STUN 状态。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
-pub const SERVICES: [&str; 2] = ["https://ipwho.is/", "https://ipapi.co/json/"];
+pub const SERVICES: [&str; 5] = [
+    "https://api.ipquery.io/?format=json",
+    "https://ipinfo.io/json",
+    "https://api.ip.sb/geoip",
+    "https://get.geojs.io/v1/ip/geo.json",
+    "https://ipwho.is/",
+];
 pub const CLASSIFICATION_SERVICE: &str = "https://api.ipquery.io/";
+const COUNTRY_TRACE_URLS: [&str; 2] = [
+    "https://1.1.1.1/cdn-cgi/trace",
+    "https://www.cloudflare.com/cdn-cgi/trace",
+];
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Exit {
     pub ip: String,
@@ -23,57 +33,235 @@ pub struct Exit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosting_error: Option<String>,
 }
-pub fn parse(data: &Value) -> Result<Exit, String> {
-    if data["success"].as_bool() == Some(false) || data["error"].as_bool() == Some(true) {
-        return Err("出口服务未返回有效结果。".into());
-    }
-    let ip = data["ip"].as_str().ok_or("出口 IP 缺失。")?;
-    ip.parse::<std::net::IpAddr>()
-        .map_err(|_| "出口 IP 无效。")?;
-    let country = data["country_code"]
-        .as_str()
-        .filter(|x| x.len() == 2 && x.bytes().all(|c| c.is_ascii_uppercase()))
-        .ok_or("出口国家无效。")?;
-    let raw_asn = data
-        .get("asn")
-        .or_else(|| data.get("connection").and_then(|c| c.get("asn")));
-    let asn = match raw_asn {
-        Some(Value::Number(n)) => Some(format!("AS{n}")),
-        Some(Value::String(s)) if !s.trim().is_empty() && s.len() < 60 => {
+fn parse_asn_value(raw: Option<&Value>) -> Option<String> {
+    match raw {
+        Some(Value::Number(n)) => n.as_u64().filter(|v| *v > 0).map(|v| format!("AS{v}")),
+        Some(Value::String(s)) => {
             let trimmed = s.trim();
-            if trimmed.to_ascii_uppercase().starts_with("AS") {
-                Some(trimmed.to_string())
+            if trimmed.is_empty()
+                || trimmed.len() >= 60
+                || trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("AS0")
+            {
+                return None;
+            }
+            if trimmed.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("AS") {
+                Some(format!("AS{}", &trimmed[2..]))
             } else {
                 Some(format!("AS{trimmed}"))
             }
         }
         _ => None,
-    };
+    }
+}
+fn split_leading_asn(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 || !trimmed[..2].eq_ignore_ascii_case("AS") {
+        return None;
+    }
+    let after_prefix = &trimmed[2..];
+    let digit_len = after_prefix
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digit_len == 0 || digit_len > 10 {
+        return None;
+    }
+    let digits = &after_prefix[..digit_len];
+    if digits.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let rest = &after_prefix[digit_len..];
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let org = rest.trim();
+    if org.is_empty() {
+        return None;
+    }
+    Some((format!("AS{digits}"), org.to_string()))
+}
+pub fn parse(data: &Value) -> Result<Exit, String> {
+    if data["success"].as_bool() == Some(false)
+        || data["error"].as_bool() == Some(true)
+        || data
+            .get("error")
+            .is_some_and(|v| v.is_object() || v.is_string())
+    {
+        return Err("出口服务未返回有效结果。".into());
+    }
+    let ip = data["ip"].as_str().ok_or("出口 IP 缺失。")?;
+    ip.parse::<std::net::IpAddr>()
+        .map_err(|_| "出口 IP 无效。")?;
+    let raw_country = data
+        .get("country_code")
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            data.get("location")
+                .and_then(|loc| loc.get("country_code"))
+                .filter(|v| !v.is_null())
+        })
+        .or_else(|| data.get("country").filter(|v| !v.is_null()));
+    let country = raw_country
+        .and_then(Value::as_str)
+        .filter(|x| x.len() == 2 && x.bytes().all(|c| c.is_ascii_uppercase()))
+        .ok_or("出口国家无效。")?;
+    fn non_empty(v: &Value) -> Option<&str> {
+        v.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let mut asn = parse_asn_value(data.get("asn"))
+        .or_else(|| parse_asn_value(data.get("connection").and_then(|c| c.get("asn"))))
+        .or_else(|| parse_asn_value(data.get("isp").and_then(|c| c.get("asn"))));
+    let raw_isp = non_empty(&data["org"])
+        .or_else(|| non_empty(&data["connection"]["isp"]))
+        .or_else(|| non_empty(&data["connection"]["org"]))
+        .or_else(|| non_empty(&data["isp"]["isp"]))
+        .or_else(|| non_empty(&data["isp"]["org"]))
+        .or_else(|| non_empty(&data["isp"]))
+        .or_else(|| non_empty(&data["organization_name"]))
+        .or_else(|| non_empty(&data["organization"]))
+        .or_else(|| non_empty(&data["asn_organization"]))
+        .unwrap_or("");
+    let mut isp = raw_isp.to_string();
+    if asn.is_none() {
+        if let Some((parsed_asn, stripped_org)) = split_leading_asn(&isp) {
+            asn = Some(parsed_asn);
+            isp = stripped_org;
+        }
+    }
     let hosting = data["hosting"]
         .as_bool()
-        .or_else(|| data["security"]["hosting"].as_bool());
-    Ok(Exit {
+        .or_else(|| data["security"]["hosting"].as_bool())
+        .or_else(|| data["risk"]["is_datacenter"].as_bool())
+        .or_else(|| {
+            let conn_type = data["connection"]["type"]
+                .as_str()
+                .or_else(|| data["asn"]["type"].as_str());
+            match conn_type.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("hosting" | "datacenter") => Some(true),
+                Some("isp") => Some(false),
+                _ => None,
+            }
+        });
+    let mut exit = Exit {
         ip: ip.into(),
         country: country.into(),
-        city: data["city"].as_str().unwrap_or("").into(),
-        timezone: data["timezone"]
-            .as_str()
-            .or_else(|| data["timezone"]["id"].as_str())
+        city: non_empty(&data["city"])
+            .or_else(|| non_empty(&data["location"]["city"]))
             .unwrap_or("")
             .into(),
-        isp: data["org"]
-            .as_str()
-            .or_else(|| data["connection"]["isp"].as_str())
-            .or_else(|| data["connection"]["org"].as_str())
+        timezone: non_empty(&data["timezone"])
+            .or_else(|| non_empty(&data["timezone"]["id"]))
+            .or_else(|| non_empty(&data["location"]["timezone"]))
             .unwrap_or("")
             .into(),
+        isp,
         asn,
         hosting,
         ..Default::default()
-    })
+    };
+    apply_builtin_classification(&mut exit);
+    Ok(exit)
 }
 pub async fn probe(proxy: &str) -> Result<Exit, String> {
     probe_with_classification(proxy, &SERVICES, Some(CLASSIFICATION_SERVICE)).await
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExitTrace {
+    pub country: String,
+    pub ip: Option<String>,
+}
+
+pub(super) fn parse_trace_exit(body: &str) -> Option<ExitTrace> {
+    let mut country = None;
+    let mut ip = None;
+    for line in body.lines().take(64) {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            match k {
+                "loc" => {
+                    let cc = v.trim();
+                    if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_alphabetic()) {
+                        country = Some(cc.to_ascii_uppercase());
+                    }
+                }
+                "ip" => {
+                    let raw_ip = v.trim();
+                    if raw_ip.parse::<std::net::IpAddr>().is_ok() {
+                        ip = Some(raw_ip.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    country.map(|country| ExitTrace { country, ip })
+}
+
+pub(crate) async fn probe_exit_trace(proxy: &str) -> Result<ExitTrace, String> {
+    probe_exit_trace_with_urls(proxy, &COUNTRY_TRACE_URLS, &SERVICES).await
+}
+
+pub(super) async fn probe_exit_trace_with_urls(
+    proxy: &str,
+    trace_urls: &[&str],
+    geo_services: &[&str],
+) -> Result<ExitTrace, String> {
+    let normalized_proxy = super::config::normalize_reqwest_proxy(proxy);
+    if !normalized_proxy.is_empty() && !trace_urls.is_empty() {
+        if let Ok(req_proxy) = reqwest::Proxy::all(&normalized_proxy) {
+            if let Ok(client) = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(5))
+                .proxy(req_proxy)
+                .build()
+            {
+                for url in trace_urls {
+                    let Ok(mut resp) = client.get(*url).send().await else {
+                        continue;
+                    };
+                    if !resp.status().is_success() {
+                        continue;
+                    }
+                    let mut bytes = Vec::with_capacity(512);
+                    let mut ok_body = true;
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        if bytes.len() + chunk.len() > 8_192 {
+                            ok_body = false;
+                            break;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    if ok_body {
+                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                            if let Some(trace) = parse_trace_exit(text) {
+                                return Ok(trace);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    probe_with_classification(proxy, geo_services, None)
+        .await
+        .map(|e| ExitTrace {
+            country: e.country,
+            ip: (!e.ip.trim().is_empty()).then_some(e.ip),
+        })
+}
+
+#[cfg(test)]
+pub(super) async fn probe_country_with_urls(
+    proxy: &str,
+    trace_urls: &[&str],
+    geo_services: &[&str],
+) -> Result<String, String> {
+    probe_exit_trace_with_urls(proxy, trace_urls, geo_services)
+        .await
+        .map(|trace| trace.country)
 }
 #[cfg(test)]
 pub(super) async fn probe_urls(proxy: &str, services: &[&str]) -> Result<Exit, String> {
@@ -88,59 +276,102 @@ pub(super) async fn probe_with_classification(
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(8));
-    if !proxy.is_empty() {
-        client = client.proxy(reqwest::Proxy::all(proxy).map_err(|_| "代理格式无效。")?);
+    let normalized_proxy = super::config::normalize_reqwest_proxy(proxy);
+    if !normalized_proxy.is_empty() {
+        client = client.proxy(
+            reqwest::Proxy::all(&normalized_proxy).map_err(|_| "代理格式无效。")?,
+        );
     }
     let client = client.build().map_err(|_| "无法建立出口检查。")?;
+    let classification_origin = classification_service
+        .and_then(|s| reqwest::Url::parse(s).ok())
+        .map(|u| u.origin().ascii_serialization());
+    let mut prior_classification_error: Option<&'static str> = None;
     let mut errors = Vec::new();
     for address in services {
-        let name = reqwest::Url::parse(address)
-            .ok()
+        let parsed_url = reqwest::Url::parse(address).ok();
+        let name = parsed_url
+            .as_ref()
             .and_then(|u| u.host_str().map(str::to_owned))
             .unwrap_or_default();
-        let result = async {
+        let same_origin_as_classifier = classification_origin.as_deref().is_some_and(|origin| {
+            parsed_url
+                .as_ref()
+                .is_some_and(|u| u.origin().ascii_serialization() == origin)
+        });
+        let result: Result<(Exit, Option<bool>), (String, Option<&'static str>)> = async {
             let mut response = client.get(*address).send().await.map_err(|e| {
                 if e.is_timeout() {
-                    "请求超时"
+                    ("请求超时".to_string(), Some("timeout"))
                 } else {
-                    "网络连接失败"
+                    ("网络连接失败".to_string(), Some("network_error"))
                 }
-                .to_string()
             })?;
             if !response.status().is_success() {
-                return Err(format!("HTTP {}", response.status().as_u16()));
+                let status = response.status().as_u16();
+                let code = if status == 429 {
+                    "rate_limited"
+                } else {
+                    "http_error"
+                };
+                return Err((format!("HTTP {status}"), Some(code)));
             }
             let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| "出口响应读取失败".to_string())?
-            {
+            while let Some(chunk) = response.chunk().await.map_err(|e| {
+                if e.is_timeout() {
+                    ("请求超时".to_string(), Some("timeout"))
+                } else {
+                    ("出口响应读取失败".to_string(), Some("network_error"))
+                }
+            })? {
                 if bytes.len() + chunk.len() > 32_768 {
-                    return Err("出口响应过大".into());
+                    return Err(("出口响应过大".into(), Some("response_too_large")));
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            parse(&serde_json::from_slice(&bytes).map_err(|_| "出口响应格式错误".to_string())?)
+            let raw: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| ("出口响应格式错误".to_string(), None))?;
+            let ipquery_hosting = if name == "api.ipquery.io" {
+                raw["risk"]["is_datacenter"].as_bool()
+            } else {
+                None
+            };
+            let exit = parse(&raw).map_err(|e| (e, None))?;
+            Ok((exit, ipquery_hosting))
         }
         .await;
         match result {
-            Ok(mut exit) => {
+            Ok((mut exit, ipquery_hosting)) => {
+                if let Some(ipq_flag) = ipquery_hosting {
+                    if exit.hosting == Some(ipq_flag) {
+                        exit.hosting_source = Some("ipquery".into());
+                    }
+                }
                 if exit.hosting.is_none() {
                     if let Some(service) = classification_service {
-                        match supplement_hosting(&client, &exit.ip, service).await {
-                            Ok(hosting) => {
-                                exit.hosting = Some(hosting);
-                                exit.hosting_source = Some("ipquery".into());
+                        if let Some(err) = prior_classification_error {
+                            exit.hosting_error = Some(err.into());
+                        } else {
+                            match supplement_hosting(&client, &exit.ip, service).await {
+                                Ok(hosting) => {
+                                    exit.hosting = Some(hosting);
+                                    exit.hosting_source = Some("ipquery".into());
+                                }
+                                Err(error) => exit.hosting_error = Some(error.into()),
                             }
-                            Err(error) => exit.hosting_error = Some(error.into()),
                         }
                     }
                 }
                 return Ok(exit);
             }
-            Err(error) => errors.push(format!("{name}：{error}")),
+            Err((error, classifier_code)) => {
+                if same_origin_as_classifier && prior_classification_error.is_none() {
+                    prior_classification_error = classifier_code;
+                }
+                errors.push(format!("{name}：{error}"));
+            }
         }
     }
     Err(format!(
@@ -148,6 +379,74 @@ pub(super) async fn probe_with_classification(
         errors.join("；")
     ))
 }
+pub(crate) async fn probe_ip_via_ipquery(proxy: &str, ip: &str) -> Result<Exit, String> {
+    let parsed_ip = ip
+        .trim()
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| "出口 IP 无效。".to_string())?;
+    let mut client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36")
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(6));
+    let normalized_proxy = super::config::normalize_reqwest_proxy(proxy);
+    if !normalized_proxy.is_empty() {
+        client = client.proxy(
+            reqwest::Proxy::all(&normalized_proxy).map_err(|_| "代理格式无效。".to_string())?,
+        );
+    }
+    let client = client.build().map_err(|_| "无法建立出口检查。".to_string())?;
+    let mut response = client
+        .get(format!("{CLASSIFICATION_SERVICE}{parsed_ip}?format=json"))
+        .send()
+        .await
+        .map_err(|_| "网络连接失败".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "出口响应读取失败".to_string())?
+    {
+        if bytes.len() + chunk.len() > 32_768 {
+            return Err("出口响应过大".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let mut data: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "出口响应格式错误".to_string())?;
+    if data.get("country_code").is_none() {
+        if let Some(cc) = data["location"]["country_code"]
+            .as_str()
+            .map(str::to_string)
+        {
+            data["country_code"] = Value::String(cc);
+        }
+    }
+    if let Some(returned) = data.get("ip").and_then(Value::as_str) {
+        let actual = returned
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| "出口响应格式错误".to_string())?;
+        if actual != parsed_ip {
+            return Err("出口 IP 不一致".into());
+        }
+    } else {
+        data["ip"] = Value::String(parsed_ip.to_string());
+    }
+    let ipquery_hosting = data["risk"]["is_datacenter"].as_bool();
+    let mut exit = parse(&data)?;
+    if let Some(ipq_flag) = ipquery_hosting {
+        if exit.hosting == Some(ipq_flag) {
+            exit.hosting_source = Some("ipquery".into());
+        }
+    }
+    Ok(exit)
+}
+
 async fn supplement_hosting(
     client: &reqwest::Client,
     ip: &str,
@@ -155,7 +454,7 @@ async fn supplement_hosting(
 ) -> Result<bool, &'static str> {
     let mut response = client
         .get(format!("{service}{ip}?format=json"))
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(6))
         .send()
         .await
         .map_err(|e| {
@@ -336,6 +635,36 @@ impl Report {
                 .unwrap_or(true)
     }
 }
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitKind {
+    ResidentialIsp,
+    Hosting,
+    Unknown,
+}
+
+fn parse_asn_number(raw: Option<&str>) -> Option<u32> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let rest = if s.len() >= 2 && s[..2].eq_ignore_ascii_case("as") {
+        &s[2..]
+    } else {
+        s
+    };
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
 fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
     let nbytes = needle.as_bytes();
@@ -354,20 +683,164 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
     }
     false
 }
+
+const HOSTING_ASNS: &[u32] = &[
+    174,    // Cogent
+    906,    // DMIT
+    3214,   // xTom
+    4785,   // xTom
+    6939,   // Hurricane Electric
+    8068,   // Microsoft
+    8075,   // Microsoft Azure
+    8100,   // QuadraNet
+    8987,   // Amazon AWS
+    9009,   // M247
+    11854,  // Internap
+    11878,  // Tzulo
+    12876,  // Scaleway / Online S.A.S.
+    13335,  // Cloudflare
+    14061,  // DigitalOcean
+    14618,  // Amazon AWS
+    15169,  // Google Cloud (distinct from Google Fiber AS16591)
+    16265,  // Leaseweb
+    16276,  // OVH
+    16509,  // Amazon AWS
+    16625,  // Akamai
+    20473,  // Vultr / Choopa / The Constant Company
+    20940,  // Akamai
+    21859,  // Zenlayer
+    24940,  // Hetzner
+    25820,  // IT7 Networks / Bandwagon
+    28753,  // Leaseweb
+    30633,  // Leaseweb US
+    31898,  // Oracle Cloud
+    32097,  // Wholesale Internet
+    33387,  // Nocix
+    35916,  // Multacom
+    36007,  // Kamatera
+    36351,  // HostPapa
+    36352,  // ColoCrossing / Velocity Servers
+    37963,  // Alibaba / Aliyun
+    38895,  // Amazon AWS
+    40021,  // Contabo
+    40065,  // CeraNetworks
+    40676,  // Psychz
+    42708,  // GleSYS
+    45090,  // Tencent
+    45102,  // Alibaba Cloud
+    46844,  // Sharktech
+    47583,  // Hostinger
+    51167,  // Contabo
+    53667,  // FranTech / BuyVM
+    54113,  // Fastly
+    54290,  // Hostwinds
+    54574,  // DMIT
+    60068,  // Datacamp / CDN77
+    60781,  // Leaseweb
+    62567,  // DigitalOcean
+    63949,  // Linode / Akamai Connected Cloud
+    132203, // Tencent Cloud
+    202053, // UpCloud
+    209242, // Cloudflare
+    212238, // Datacamp
+    213230, // Hetzner
+    396982, // Google Cloud
+    398101, // RackNerd / Sharktech
+    398493, // Hostwinds
+];
+
+const RESIDENTIAL_ASNS: &[u32] = &[
+    209,    // CenturyLink / Quantum Fiber / Qwest
+    577,    // Bell Canada
+    701,    // Verizon / Fios / MCI residential
+    702,    // Verizon Business / UUNET residential EMEA
+    812,    // Rogers
+    852,    // Telus
+    2516,   // KDDI
+    2527,   // So-net
+    2856,   // BT (British Telecom)
+    3215,   // Orange
+    3320,   // Deutsche Telekom
+    3462,   // Chunghwa Telecom / HiNet
+    3758,   // Singtel
+    4181,   // TDS Telecom
+    4657,   // StarHub
+    4713,   // NTT OCN
+    4760,   // HKT / PCCW / Netvigator
+    5089,   // Virgin Media
+    5607,   // Sky Broadband
+    5650,   // Frontier Communications
+    6079,   // RCN / RCN Corporation / Astound Broadband
+    6128,   // Cablevision / Optimum / Altice USA
+    6167,   // Verizon Cellco
+    6389,   // BellSouth / AT&T
+    7015,   // Comcast
+    7016,   // Comcast
+    7018,   // AT&T / SBC
+    7029,   // Windstream / Kinetic
+    7473,   // Singtel
+    7843,   // Time Warner Cable / Spectrum / Grande
+    7922,   // Comcast Cable / Xfinity
+    8047,   // GCI Communications
+    9269,   // HKBN
+    9506,   // Singtel
+    10796,  // Charter / Spectrum
+    10910,  // Altafiber / Cincinnati Bell
+    11232,  // Midco
+    11351,  // Charter / Spectrum
+    11404,  // Wave Broadband / Astound
+    11426,  // Charter / Spectrum
+    11427,  // Charter / Spectrum
+    11492,  // Sparklight / Cable One
+    11858,  // Hawaiian Telcom
+    12083,  // WideOpenWest / WOW! / Knology
+    12271,  // Charter / Spectrum
+    12322,  // Free SAS
+    13630,  // Armstrong
+    13977,  // Consolidated Communications / Fidium
+    14593,  // Starlink
+    14654,  // Ting Fiber
+    16591,  // Google Fiber (residential FTTH, distinct from Google Cloud)
+    17676,  // SoftBank Broadband
+    19108,  // Suddenlink / Optimum / Grande
+    20001,  // Charter / Spectrum
+    20055,  // Ziply Fiber
+    20057,  // AT&T Mobility / Broadband
+    20115,  // Charter / Spectrum
+    21707,  // Breezeline / Atlantic Broadband
+    21928,  // T-Mobile USA
+    22394,  // Cellco / Verizon Wireless
+    22561,  // CenturyLink
+    22773,  // Cox Communications
+    30036,  // Mediacom
+    30600,  // Metronet
+    33363,  // Bright House / Spectrum
+    33651,  // Comcast
+    33657,  // Comcast
+    33668,  // Comcast
+    40127,  // Brightspeed
+    46375,  // Sonic.net
+    394925, // Starry
+];
+
 pub fn is_hosting_exit(exit: &Exit) -> bool {
-    if exit.hosting == Some(true) {
-        return true;
+    let asn_num = parse_asn_number(exit.asn.as_deref()).or_else(|| parse_asn_number(Some(&exit.isp)));
+    if let Some(num) = asn_num {
+        if HOSTING_ASNS.contains(&num) {
+            return true;
+        }
     }
     let text = format!(
         " {} {} ",
         exit.isp.to_ascii_lowercase(),
         exit.asn.as_deref().unwrap_or("").to_ascii_lowercase()
     );
-    const WORD_KEYWORDS: [&str; 14] = [
+    let is_google_fiber = asn_num == Some(16591) || text.contains("google fiber") || contains_ascii_word(&text, "gfiber");
+    const WORD_KEYWORDS: [&str; 17] = [
         "aws", "gcp", "azure", "ovh", "m247", "vps", "idc", "xtom", "dmit", "cera", "kurun",
-        "nocix", "buyvm", "v.ps",
+        "nocix", "buyvm", "v.ps", "tzulo", "cogent", "ec2",
     ];
-    const SUBSTRING_KEYWORDS: [&str; 33] = [
+    const SUBSTRING_KEYWORDS: [&str; 44] = [
         "amazon",
         "google cloud",
         "microsoft",
@@ -385,6 +858,7 @@ pub fn is_hosting_exit(exit: &Exit) -> bool {
         "cloudflare",
         "fastly",
         "oracle cloud",
+        "ibm cloud",
         "alibaba",
         "aliyun",
         "tencent",
@@ -394,25 +868,241 @@ pub fn is_hosting_exit(exit: &Exit) -> bool {
         "psychz",
         "quadranet",
         "colocrossing",
+        "velocity servers",
+        "hurricane electric",
+        "hostpapa",
+        "hostinger",
         "scaleway",
+        "online s.a.s",
         "upcloud",
         "kamatera",
         "bandwagon",
         "it7 networks",
         "hostwinds",
         "racknerd",
+        "wholesale internet",
+        "data center",
+        "cloud network",
+        "hosting network",
+        "dedicated network",
     ];
-    const EXTRA_KEYWORDS: [&str; 6] = [
+    const EXTRA_KEYWORDS: [&str; 11] = [
         "frantech",
         "cloudie",
         "ceranetworks",
         "datacenter",
         "hosting",
+        "colocation",
+        "softlayer",
+        "glesys",
+        "internap",
         "server",
+        "servers",
     ];
-    WORD_KEYWORDS.iter().any(|kw| contains_ascii_word(&text, kw))
+    if WORD_KEYWORDS.iter().any(|kw| contains_ascii_word(&text, kw))
         || SUBSTRING_KEYWORDS.iter().any(|kw| text.contains(kw))
         || EXTRA_KEYWORDS.iter().any(|kw| contains_ascii_word(&text, kw))
+    {
+        return true;
+    }
+    if !is_google_fiber && text.contains("google llc") {
+        return true;
+    }
+    exit.hosting == Some(true)
+}
+
+pub fn is_residential_isp_exit(exit: &Exit) -> bool {
+    if is_hosting_exit(exit) {
+        return false;
+    }
+    let asn_num = parse_asn_number(exit.asn.as_deref()).or_else(|| parse_asn_number(Some(&exit.isp)));
+    if let Some(num) = asn_num {
+        if RESIDENTIAL_ASNS.contains(&num) {
+            return true;
+        }
+    }
+    let text = format!(" {} ", exit.isp.to_ascii_lowercase());
+    const RES_WORDS: &[&str] = &[
+        "rcn",
+        "astound",
+        "comcast",
+        "xfinity",
+        "charter",
+        "spectrum",
+        "verizon",
+        "fios",
+        "cellco",
+        "uunet",
+        "cox",
+        "optimum",
+        "altice",
+        "cablevision",
+        "suddenlink",
+        "frontier",
+        "centurylink",
+        "qwest",
+        "windstream",
+        "kinetic",
+        "mediacom",
+        "breezeline",
+        "wideopenwest",
+        "knology",
+        "sparklight",
+        "ziply",
+        "fidium",
+        "brightspeed",
+        "midco",
+        "armstrong",
+        "altafiber",
+        "metronet",
+        "starry",
+        "hinet",
+        "chunghwa",
+        "netvigator",
+        "hkbn",
+        "pccw",
+        "hkt",
+        "kddi",
+        "softbank",
+        "ocn",
+        "singtel",
+        "starhub",
+        "rogers",
+        "telus",
+        "starlink",
+    ];
+    const RES_PHRASES: &[&str] = &[
+        "rcn corporation",
+        "rcn telecom",
+        "astound broadband",
+        "wave broadband",
+        "grande communications",
+        "time warner cable",
+        "bright house",
+        "at&t",
+        "bellsouth",
+        "sbc internet",
+        "quantum fiber",
+        "atlantic broadband",
+        "wow! internet",
+        "cable one",
+        "google fiber",
+        "sonic.net",
+        "sonic telecom",
+        "consolidated communications",
+        "tds telecom",
+        "cincinnati bell",
+        "ting fiber",
+        "ting internet",
+        "hawaiian telcom",
+        "gci communications",
+        "gci communication",
+        "general communication",
+        "mci communications",
+        "t-mobile",
+        "ntt communications",
+        "ntt docomo",
+        "so-net",
+        "british telecom",
+        "bt group",
+        "virgin media",
+        "sky broadband",
+        "sky uk",
+        "deutsche telekom",
+        "free sas",
+        "proxad",
+        "bell canada",
+    ];
+    RES_WORDS.iter().any(|kw| contains_ascii_word(&text, kw))
+        || RES_PHRASES.iter().any(|kw| contains_ascii_word(&text, kw))
+}
+
+#[cfg(test)]
+pub fn classify_exit(exit: &Exit) -> ExitKind {
+    if is_hosting_exit(exit) {
+        ExitKind::Hosting
+    } else if is_residential_isp_exit(exit) || exit.hosting == Some(false) {
+        ExitKind::ResidentialIsp
+    } else {
+        ExitKind::Unknown
+    }
+}
+
+fn canonical_residential_alias(isp_lower: &str, asn_num: Option<u32>) -> Option<&'static str> {
+    if (asn_num == Some(6079) || contains_ascii_word(isp_lower, "rcn"))
+        && !isp_lower.contains("astound")
+    {
+        return Some("Astound Broadband");
+    }
+    if (asn_num == Some(11404) || isp_lower.contains("wave broadband"))
+        && !isp_lower.contains("astound")
+    {
+        return Some("Astound");
+    }
+    if asn_num == Some(7922) && isp_lower.contains("comcast") && !isp_lower.contains("xfinity") {
+        return Some("Xfinity");
+    }
+    if matches!(asn_num, Some(20115 | 10796 | 11351 | 11426 | 11427 | 12271 | 20001 | 33363))
+        && (isp_lower.contains("charter") || isp_lower.contains("time warner") || isp_lower.contains("bright house"))
+        && !isp_lower.contains("spectrum")
+    {
+        return Some("Spectrum");
+    }
+    if asn_num == Some(701) && isp_lower.contains("verizon") && !isp_lower.contains("fios") {
+        return Some("Fios");
+    }
+    None
+}
+
+pub fn format_exit_isp_label(exit: &Exit) -> String {
+    let base = exit.isp.trim();
+    let asn_clean = exit
+        .asn
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let asn_num = parse_asn_number(asn_clean).or_else(|| parse_asn_number(Some(base)));
+    let padded_lower = format!(" {} ", base.to_ascii_lowercase());
+    let alias = canonical_residential_alias(&padded_lower, asn_num);
+    let has_asn_in_base = asn_clean.is_some_and(|a| {
+        base.to_ascii_uppercase()
+            .contains(&a.to_ascii_uppercase())
+    });
+
+    if base.is_empty() {
+        return match (alias, asn_clean) {
+            (Some(al), Some(a)) => format!("{al} ({a})"),
+            (Some(al), None) => al.to_string(),
+            (None, Some(a)) => a.to_string(),
+            (None, None) => String::new(),
+        };
+    }
+
+    let formatted = match (alias, asn_clean.filter(|_| !has_asn_in_base)) {
+        (Some(al), Some(a)) => format!("{base} ({al} · {a})"),
+        (Some(al), None) => format!("{base} ({al})"),
+        (None, Some(a)) => format!("{base} ({a})"),
+        (None, None) => base.to_string(),
+    };
+    if formatted.len() < 280 {
+        formatted
+    } else {
+        base.to_string()
+    }
+}
+
+pub fn apply_builtin_classification(exit: &mut Exit) {
+    if is_hosting_exit(exit) {
+        exit.hosting = Some(true);
+        exit.hosting_error = None;
+        exit.isp = format_exit_isp_label(exit);
+    } else if is_residential_isp_exit(exit) {
+        if exit.hosting.is_none() {
+            exit.hosting = Some(false);
+            exit.hosting_error = None;
+        }
+        exit.isp = format_exit_isp_label(exit);
+    }
 }
 #[derive(Serialize)]
 pub struct Check {
@@ -619,7 +1309,7 @@ pub fn checks(
                 let exit = r.exit.as_ref()?;
                 let isp_ok = if exit.hosting == Some(true) || is_hosting_exit(exit) {
                     Some(false)
-                } else if exit.hosting == Some(false) {
+                } else if exit.hosting == Some(false) || is_residential_isp_exit(exit) {
                     Some(true)
                 } else {
                     None
@@ -646,8 +1336,10 @@ pub fn checks(
             }),
             if let Some(r) = report {
                 if let Some(exit) = r.exit.as_ref() {
-                    let isp_tag = if is_hosting_exit(exit) {
+                    let isp_tag = if exit.hosting == Some(true) || is_hosting_exit(exit) {
                         "IDC 机房（高风控）"
+                    } else if is_residential_isp_exit(exit) {
+                        "住宅宽带 ISP"
                     } else if exit.hosting == Some(false) {
                         "分类数据源未标记为机房"
                     } else {

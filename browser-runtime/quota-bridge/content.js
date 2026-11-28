@@ -1,5 +1,5 @@
-// [INPUT]: Explicit loopback fragment and same-origin Claude account/organization API responses.
-// [OUTPUT]: Fingerprint candidates, allowlisted metadata and bounded failure reasons for the local callback.
+// [INPUT]: Explicit loopback fragment and same-origin Claude account/organization API responses (subscription, usage, optional kyc_status).
+// [OUTPUT]: Fingerprint candidates, allowlisted metadata (including stripped kyc_status) and bounded failure reasons for the local callback.
 // [POS]: Fixed MV3 page bridge; account identity is selected by the local quota_identity fingerprint.
 "use strict";
 let quotaRequestDeadlineMs = 0;
@@ -41,9 +41,10 @@ let quotaRequestDeadlineMs = 0;
 
     const encoded = encodeURIComponent(organizationUuid);
     failure = "usage_unavailable";
-    const [subscriptionDetails, usage] = await Promise.all([
+    const [subscriptionDetails, usage, kycStatus] = await Promise.all([
       getJsonOptional(`/api/organizations/${encoded}/subscription_details`),
-      getJson(`/api/organizations/${encoded}/usage?at_wall=1&skip_spend=1`)
+      getJson(`/api/organizations/${encoded}/usage?at_wall=1&skip_spend=1`),
+      getJsonOptional(`/api/organizations/${encoded}/kyc_status`)
     ]);
     failure = "identity_unavailable";
     const identityAfter = await readIdentity();
@@ -58,12 +59,14 @@ let quotaRequestDeadlineMs = 0;
       ends_at: grant?.ends_at,
       paused: grant?.paused
     })) : undefined;
+    const projectedSubscription = projectSubscriptionDetails(subscriptionDetails);
+    const projectedKyc = projectKycStatus(kycStatus);
     const snapshot = {
       nonce,
       account_uuid: accountUuid,
       organization_uuid: organizationUuid,
-      subscription_details: subscriptionDetails?.next_charge_date
-        ? { next_charge_date: subscriptionDetails.next_charge_date } : undefined,
+      ...(projectedSubscription ? { subscription_details: projectedSubscription } : {}),
+      ...(projectedKyc ? { kyc_status: projectedKyc } : {}),
       usage: usage ? { ...(cedar ? { cedar_ember: {
         ...(typeof cedar.eligible === "boolean" ? { eligible: cedar.eligible } : {}),
         ...(grants ? { grants } : {})
@@ -139,9 +142,11 @@ async function readTextLimited(response, maximum) {
 }
 
 async function readIdentity() {
-  const account = await getJson("/api/account");
-  const profile = await getJsonOptional("/api/account_profile");
-  const organizationsResponse = await getJson("/api/organizations");
+  const [account, profile, organizationsResponse] = await Promise.all([
+    getJson("/api/account"),
+    getJsonOptional("/api/account_profile"),
+    getJson("/api/organizations")
+  ]);
   const organizations = Array.isArray(organizationsResponse)
     ? organizationsResponse : organizationsResponse?.organizations;
   const accountObjects = [account, account?.account, profile, profile?.account]
@@ -156,6 +161,41 @@ async function readIdentity() {
   };
 }
 
+function projectSubscriptionDetails(details) {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return undefined;
+  const projected = {};
+  if (typeof details.cancel_at_period_end === "boolean") {
+    projected.cancel_at_period_end = details.cancel_at_period_end;
+  }
+  for (const key of [
+    "next_charge_date",
+    "canceled_at",
+    "cancelled_at",
+    "ends_at",
+    "cancel_at",
+    "current_period_end",
+    "access_until"
+  ]) {
+    const value = details[key];
+    if (typeof value === "string" && value.trim() && value.length <= 128) {
+      projected[key] = value.trim();
+    }
+  }
+  return Object.keys(projected).length > 0 ? projected : undefined;
+}
+
+function projectKycStatus(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const status = typeof raw.status === "string" ? raw.status.trim().toLowerCase() : "";
+  if (!status || status.length > 32) return undefined;
+  const rawKind = typeof raw.check_kind === "string" ? raw.check_kind.trim().toLowerCase() : "";
+  const check_kind = /^[a-z0-9_-]{1,32}$/.test(rawKind) ? rawKind : undefined;
+  return {
+    status,
+    ...(check_kind ? { check_kind } : {})
+  };
+}
+
 function sameIdentity(left, right) {
   const same = (a, b) => a.length === b.length && a.every((value, index) => value === b[index]);
   return same(left.accountUuids, right.accountUuids) && same(left.emails, right.emails);
@@ -163,10 +203,36 @@ function sameIdentity(left, right) {
 
 function projectWindows(usage) {
   const result = {};
-  for (const name of ["five_hour", "seven_day"]) {
+  if (usage && usage.five_hour === null) {
+    result.five_hour = null;
+  }
+  for (const name of ["five_hour", "seven_day", "seven_day_fable", "seven_day_opus", "seven_day_sonnet"]) {
     const window = usage?.[name];
     if (window && typeof window === "object" && !Array.isArray(window)) {
       result[name] = { utilization: window.utilization, resets_at: window.resets_at };
+    }
+  }
+  if (Array.isArray(usage?.limits)) {
+    const projectedLimits = usage.limits
+      .filter((item) => item && typeof item === "object" && !Array.isArray(item) && item.kind === "weekly_scoped")
+      .slice(0, 32)
+      .map((item) => {
+        const model = item.scope?.model;
+        const safeModel = model && typeof model === "object" && !Array.isArray(model)
+          ? {
+              ...(typeof model.id === "string" ? { id: model.id.slice(0, 128) } : {}),
+              ...(typeof model.display_name === "string" ? { display_name: model.display_name.slice(0, 128) } : {})
+            }
+          : undefined;
+        return {
+          kind: "weekly_scoped",
+          utilization: item.utilization,
+          resets_at: item.resets_at,
+          ...(safeModel && Object.keys(safeModel).length > 0 ? { scope: { model: safeModel } } : {})
+        };
+      });
+    if (projectedLimits.length > 0) {
+      result.limits = projectedLimits;
     }
   }
   return result;

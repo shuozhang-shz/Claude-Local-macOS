@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Independent identity/browser/system/CLI reads, page icons, locale and local refresh event.
- * [OUTPUT]: Progressive environment overview, scoped failure reasons and eight consistent configuration destinations (including Risk & KYC).
+ * [OUTPUT]: Horizontal telemetry strip (including pure in-memory pool readiness, Reset Card count & active subagent slots from identities_read), scoped failure feedback and compact 2-column workbench action grid across eight destinations.
  * [POS]: Mounted only on the quick page; actions navigate or refresh guarded reads, never rotate fingerprints, start browsers or change system settings.
  * [PROTOCOL]: Update this header and src/CLAUDE.md with changes.
  */
@@ -14,6 +14,12 @@ import type {BrowserState} from './browser-model';
 import type {IdentityState} from './identity-model';
 import type {Page} from './navigation';
 import {pageIcons} from './page-icons';
+import {
+  evaluateSmartRelay,
+  getSmartRelayConfig,
+  summarizeRelayPool,
+  type RelayAccountInput,
+} from './smart-relay-model';
 import './quick-setup.css';
 
 type SystemSnapshot = {timezone: string; languages: string[]};
@@ -53,10 +59,67 @@ export function QuickSetupPanel({onNavigate}: {onNavigate: (page: Page) => void}
   const browserStatus = t(browser.value?.engine_ready ? browser.value.running ? 'quick.browserRunning' : 'quick.browserReady' : 'quick.browserMissing');
   const cliStatus = t(cli.value?.method ? cli.value.running ? 'quick.cliRunning' : 'quick.cliInstalled' : 'quick.cliMissing');
   const linked = browser.value?.identity_linked ?? browser.value?.identity?.linked;
+  const identityDetail = (() => {
+    const idVal = identity.value;
+    if (!idVal) return '—';
+    const base = t('quick.savedCount', {n: idVal.records.length});
+    const nowSec = Math.floor(Date.now() / 1000);
+    const savedRows = idVal.records.filter(row => !idVal.current.present || row.id !== idVal.active);
+    const poolAccounts: RelayAccountInput[] = [
+      ...(idVal.current.present
+        ? [
+            {
+              id: idVal.active || 'current',
+              name: idVal.current.display_name || 'Current',
+              email: idVal.current.email,
+              plan: idVal.current.plan,
+              auth_status: idVal.current.auth_status,
+              subscription_expires_at: idVal.current.subscription_expires_at,
+              isCurrent: true,
+              listIndex: 0,
+              summary: idVal.current,
+            },
+          ]
+        : []),
+      ...savedRows.map((row, idx) => {
+        const sum = idVal.summaries?.[row.id];
+        return {
+          id: row.id,
+          name: row.name,
+          email: sum?.email,
+          plan: sum?.plan,
+          auth_status: sum?.auth_status,
+          subscription_expires_at: sum?.subscription_expires_at,
+          isCurrent: false,
+          listIndex: idx + 1,
+          summary: sum,
+        };
+      }),
+    ];
+    const poolSummary = summarizeRelayPool(
+      evaluateSmartRelay(poolAccounts, getSmartRelayConfig(), nowSec).candidates,
+      nowSec,
+    );
+    const activeSlotCount = Object.values(idVal.slot_sessions ?? {}).reduce(
+      (sum, list) => sum + (Array.isArray(list) ? list.length : 0),
+      0,
+    );
+    const extras: string[] = [];
+    if (poolAccounts.length > 1 && poolSummary.readyCount > 0) {
+      extras.push(t('quick.poolReadyShort', {ready: poolSummary.readyCount, total: poolSummary.includedCount}));
+    }
+    if (poolSummary.totalManualResetsRemaining > 0) {
+      extras.push(t('relay.resetCardBadge', {count: poolSummary.totalManualResetsRemaining}));
+    }
+    if (activeSlotCount > 0) {
+      extras.push(t('relay.slotLiveCount', {count: activeSlotCount}));
+    }
+    return extras.length > 0 ? `${base} · ${extras.join(' · ')}` : base;
+  })();
   const snapshots = [
     {key: 'browser', label: t('浏览环境'), state: browser, value: browserStatus, detail: t(linked == null ? 'quick.unknown' : linked ? 'quick.browserLinked' : 'quick.browserIndependent')},
     {key: 'system', label: t('电脑环境'), state: system, value: system.value?.timezone || t('quick.unknown'), detail: system.value?.languages.join(' · ') || '—'},
-    {key: 'identity', label: t('身份管理'), state: identity, value: identityStatus, detail: identity.value ? t('quick.savedCount', {n: identity.value.records.length}) : '—'},
+    {key: 'identity', label: t('身份管理'), state: identity, value: identityStatus, detail: identityDetail},
     {key: 'cli', label: 'Claude Code CLI', state: cli, value: cliStatus, detail: cli.value?.version || '—'},
   ];
   const failed = snapshots.filter(({state}) => state.error);
@@ -74,35 +137,51 @@ export function QuickSetupPanel({onNavigate}: {onNavigate: (page: Page) => void}
     <header className="cleanup-title quick-header"><h1>{t('快速配置')}</h1><Button variant="secondary" size="small" loading={busy} aria-label={t('quick.refresh')} leftIcon={<Refresh size={15} aria-hidden="true" />} onClick={() => setRevision(value => value + 1)}>{t('quick.refresh')}</Button></header>
     <div className="quick-content">
       <section className="settings-card quick-overview" aria-busy={busy}>
-        <div className="quick-overview-heading"><h2>{t('quick.overview')}</h2><span className="settings-meta-pill" role="status">{t(busy ? 'quick.checking' : 'quick.observed')}</span></div>
+        <h2 className="sr-only">{t('quick.overview')}</h2>
         <div className="quick-state-grid">
-          {snapshots.map(({key, label, state, value, detail}) => <div key={key} data-quick-state={key} data-read-state={state.pending ? 'pending' : state.error ? 'failed' : 'ready'} aria-busy={state.pending}>
-            <span>{label}</span><strong>{status(state, value)}</strong><small>{state.pending || state.error ? '—' : detail}</small>
-            {state.error && <small className="quick-read-error">{t(state.error)}</small>}
-          </div>)}
+          {snapshots.map(({key, label, state, value, detail}) => {
+            const readState = state.pending ? 'pending' : state.error ? 'failed' : 'ready';
+            const displayValue = status(state, value);
+            const displayDetail = state.pending || state.error ? '—' : detail;
+            return <div key={key} className="quick-telemetry-cell" data-quick-state={key} data-read-state={readState} aria-busy={state.pending}>
+              <div className="quick-telemetry-head">
+                <span className={`quick-status-dot is-${readState}`} aria-hidden="true" />
+                <span className="quick-telemetry-label">{label}</span>
+              </div>
+              <strong title={displayValue}>{displayValue}</strong>
+              <small title={state.pending || state.error ? '' : detail}>{displayDetail}</small>
+              {state.error && <small className="quick-read-error" title={t(state.error)}>{t(state.error)}</small>}
+            </div>;
+          })}
         </div>
         {failed.length > 0 && <div role="alert" className="system-feedback error quick-feedback"><strong>{t('quick.failedChecks', {sections: failed.map(item => item.label).join(' · ')})}</strong><p>{t('quick.partialFailure')}</p></div>}
       </section>
-      <div className="settings-group-heading"><span className="settings-group-bar" aria-hidden="true" /><h2>{t('推荐设置流程')}</h2></div>
+      <div className="settings-group-heading quick-group-heading"><span className="settings-group-bar" aria-hidden="true" /><h2>{t('推荐设置流程')}</h2></div>
       <div className="quick-setup-grid">
-        {cards.map((card, index) => {
+        {cards.map(card => {
           const Icon = pageIcons[card.page];
           const isResidueTarget = 'target' in card && card.target === 'residue';
           return <section className="settings-card quick-setup-card" key={isResidueTarget ? 'residue' : card.page} data-quick-destination={card.page}>
-          <div className="quick-card-title"><span className="settings-icon-badge" aria-hidden="true"><Icon size={19} /></span><h3>{t(card.title)}</h3></div>
-          <p>{t(card.description)}</p><Button size="small" variant="secondary" onClick={() => {
+          <span className="settings-icon-badge quick-card-icon" aria-hidden="true"><Icon size={16} /></span>
+          <div className="quick-card-copy">
+            <h3>{t(card.title)}</h3>
+            <p title={t(card.description)}>{t(card.description)}</p>
+          </div>
+          <Button size="small" variant="secondary" className="quick-card-action" onClick={() => {
             onNavigate(card.page);
             if (isResidueTarget) {
               window.setTimeout(() => {
                 const el = document.querySelector('.claude-residue');
                 if (el instanceof HTMLElement) {
-                  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  const smooth = document.documentElement.dataset.reduceMotion !== 'true';
+                  el.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
                   el.focus();
                 }
               }, 100);
             }
           }}>{t(card.action)}</Button>
-        </section>})}
+        </section>;
+        })}
       </div>
     </div>
   </section>;

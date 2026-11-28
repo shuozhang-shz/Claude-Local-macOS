@@ -1,5 +1,5 @@
 # [INPUT]: Synthetic OAuth files, mock HTTP replies and temporary application data.
-# [OUTPUT]: OAuth/browser binding, bounded grants, writer-lock persistence, strict wakeup confirmation and controlled ambiguity regressions.
+# [OUTPUT]: OAuth/browser binding, bounded grants, kyc_status persistence, writer-lock persistence, strict wakeup confirmation and controlled ambiguity regressions.
 # [POS]: Isolated tests for scripts/claude_quota_online.py; never uses real accounts or network.
 # [PROTOCOL]: Keep scripts/CLAUDE.md aligned with tested poller behavior.
 """Synthetic online quota tests; HTTP and credentials are always fixtures."""
@@ -28,6 +28,9 @@ class OnlineQuotaTests(unittest.TestCase):
             mocked = patch.object(online.urllib.request, name, return_value=value)
             mocked.start()
             self.addCleanup(mocked.stop)
+        env_patch = patch.dict(online.os.environ, {"CLAUDE_LOCAL_ALLOW_DIRECT": "1"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def fixture(self, root, *, account_uuid="account-fixture-uuid", organization_uuid="org-fixture-uuid",
                 email="fixture@example.invalid", token="synthetic-access-token"):
@@ -546,9 +549,53 @@ class OnlineQuotaTests(unittest.TestCase):
             self.assertEqual(request.host, "b.invalid:81")
             self.assertEqual(request._tunnel_host, "api.anthropic.com")
 
-    def test_unset_route_is_tagged_host_system_and_frozen(self):
-        with patch.object(online.urllib.request, "getproxies", return_value={"https": "http://host.invalid:99"}):
-            self.assertEqual(online._route({}), ("host_system", (("https", "http://host.invalid:99"),)))
+    def test_unset_route_never_calls_getproxies_and_falls_back_via_slot_proxies_then_host_settings(self):
+        with patch.object(online.urllib.request, "getproxies", side_effect=AssertionError("naked getproxies forbidden")):
+            with patch.dict(online.os.environ, {"CLAUDE_LOCAL_ALLOW_DIRECT": "0"}):
+                with self.assertRaises(online.RouteUnavailable) as ctx_err:
+                    online._route({})
+                self.assertEqual(ctx_err.exception.reason, "route_required")
+            with patch.dict(online.os.environ, {"CLAUDE_LOCAL_ALLOW_DIRECT": "1"}):
+                self.assertEqual(online._route({}), ("host_system", ()))
+            request = online.urllib.request.Request(online.ENDPOINT)
+            handler = online._FrozenProxy({}, account_route=False)
+            with patch.dict(online.os.environ, {"CLAUDE_LOCAL_ALLOW_DIRECT": "0"}):
+                with self.assertRaises(online.RouteUnavailable):
+                    handler.https_open(request)
+            with patch.dict(online.os.environ, {"CLAUDE_LOCAL_ALLOW_DIRECT": "1"}):
+                self.assertIsNone(handler.https_open(request))
+
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, cur_acc = self.fixture(Path(temp))
+            with patch.dict(online.os.environ, {"CLAUDE_LOCAL_ALLOW_DIRECT": "0"}), \
+                 patch.object(online, "_fetch") as fetch_blocked:
+                blocked_res = online.run(app, home, "current", self.expected(cur_acc))
+                blocked_wake = online.run_wakeup(app, home, "current", self.expected(cur_acc))
+            self.assertEqual(blocked_res, {"status": "route_unavailable", "reason": "route_required", "stage": "route"})
+            self.assertEqual(blocked_wake, {"status": "route_unavailable", "reason": "route_required", "stage": "route"})
+            fetch_blocked.assert_not_called()
+
+            aid = "c" * 32
+            account = {"accountUuid": "saved-c", "emailAddress": "c@example.invalid", "organizationUuid": "org-c"}
+            self.saved_fixture(app, aid, account, "")
+            # 1. Fallback to ~/.claude/settings(.local).json when smart_relay_v1.json is absent
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"HTTPS_PROXY": "http://127.0.0.1:7899"}}), encoding="utf-8"
+            )
+            cj_host, *_ = online.resolve_account(app, home, aid)
+            self.assertEqual(online._route(cj_host), ("account_proxy", (("https", "http://127.0.0.1:7899"),)))
+            # 2. smart_relay_v1.json slotProxies[aid] overrides BOTH host settings.json AND stale archived .baga proxy!
+            aid_stale = "d" * 32
+            acct_stale = {"accountUuid": "saved-d", "emailAddress": "d@example.invalid", "organizationUuid": "org-d"}
+            self.saved_fixture(app, aid_stale, acct_stale, "http://127.0.0.1:19999")
+            (app / "smart_relay_v1.json").write_text(
+                json.dumps({"schema": 1, "slotProxies": {aid: "http://127.0.0.1:7902", aid_stale: "http://127.0.0.1:7903"}}),
+                encoding="utf-8",
+            )
+            cj_slot, *_ = online.resolve_account(app, home, aid)
+            self.assertEqual(online._route(cj_slot), ("account_proxy", (("https", "http://127.0.0.1:7902"),)))
+            cj_override, *_ = online.resolve_account(app, home, aid_stale)
+            self.assertEqual(online._route(cj_override), ("account_proxy", (("https", "http://127.0.0.1:7903"),)))
 
     def test_browser_metadata_requires_exact_account_binding_and_keeps_whitelist(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -621,6 +668,106 @@ class OnlineQuotaTests(unittest.TestCase):
             self.assertEqual(entry["billing_observed_at_ms"], observed)
             self.assertNotIn("manual_resets_remaining", entry)
 
+    def test_uncapped_reset_grant_end_is_stored_validated_and_replaced(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, account = self.fixture(Path(temp))
+            observed = int(time.time() * 1000)
+            base = {
+                "account_uuid": account["accountUuid"], "organization_uuid": account["organizationUuid"],
+                "billing_date_kind": "unknown", "billing_date": None,
+                "manual_resets_remaining": 2, "manual_resets_valid_until": observed // 1000 + 86400,
+                "metadata_observed_at_ms": observed,
+            }
+            meta_path = app / "identity-vault" / "quota_web_metadata.json"
+            identity = online.quota.quota_identity(account)
+            grant_end = observed // 1000 + 20 * 86400
+            result = online.import_browser_snapshot(
+                app, home, "current", {**base, "manual_resets_grant_ends_at": grant_end}, self.expected(account))
+            self.assertEqual(result["status"], "updated")
+            stored = json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity]
+            self.assertEqual(stored["manual_resets_grant_ends_at"], grant_end)
+            self.assertEqual(stored["manual_resets_valid_until"], base["manual_resets_valid_until"])
+            # Implausible grant ends are rejected without touching stored metadata.
+            for bad in (observed // 1000 - 1, base["manual_resets_valid_until"] - 1, 253402300800, "x"):
+                rejected = online.import_browser_snapshot(
+                    app, home, "current",
+                    {**base, "metadata_observed_at_ms": observed + 500, "manual_resets_grant_ends_at": bad},
+                    self.expected(account))
+                self.assertEqual(rejected["status"], "invalid_response")
+            zero = online.import_browser_snapshot(
+                app, home, "current",
+                {**base, "manual_resets_remaining": 0, "manual_resets_grant_ends_at": grant_end},
+                self.expected(account))
+            self.assertEqual(zero["status"], "invalid_response")
+            self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity], stored)
+            # A newer observation without a grant end must not keep the older one.
+            newer = {**base, "manual_resets_remaining": 1, "metadata_observed_at_ms": observed + 1000}
+            online.import_browser_snapshot(app, home, "current", newer, self.expected(account))
+            latest = json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity]
+            self.assertEqual(latest["manual_resets_remaining"], 1)
+            self.assertNotIn("manual_resets_grant_ends_at", latest)
+
+    def test_per_grant_reset_slices_are_stored_validated_and_replaced(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, account = self.fixture(Path(temp))
+            observed = int(time.time() * 1000)
+            soon_end = observed // 1000 + 3600
+            far_end = observed // 1000 + 20 * 86400
+            base = {
+                "account_uuid": account["accountUuid"], "organization_uuid": account["organizationUuid"],
+                "billing_date_kind": "unknown", "billing_date": None,
+                "manual_resets_remaining": 3, "manual_resets_valid_until": soon_end,
+                "metadata_observed_at_ms": observed,
+            }
+            meta_path = app / "identity-vault" / "quota_web_metadata.json"
+            identity = online.quota.quota_identity(account)
+            slices = [{"resets_left": 1, "ends_at": soon_end}, {"resets_left": 2, "ends_at": far_end}]
+            res = online.import_browser_snapshot(
+                app, home, "current",
+                {**base, "manual_resets_grant_ends_at": far_end, "manual_resets_grants": slices},
+                self.expected(account))
+            self.assertEqual(res["status"], "updated")
+            stored = json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity]
+            self.assertEqual(stored["manual_resets_grants"], slices)
+            self.assertEqual(stored["manual_resets_grant_ends_at"], far_end)
+
+            # Invalid slices (mismatched sum, bad ends_at, empty, inconsistent grant_ends_at) fail closed.
+            for bad_patch in (
+                {"manual_resets_grants": [{"resets_left": 1, "ends_at": far_end}], "manual_resets_grant_ends_at": far_end},
+                {"manual_resets_grants": [{"resets_left": 3, "ends_at": observed // 1000 - 1}], "manual_resets_grant_ends_at": far_end},
+                {"manual_resets_grants": [{"resets_left": 3, "ends_at": 253402300800}], "manual_resets_grant_ends_at": far_end},
+                {"manual_resets_grants": [], "manual_resets_grant_ends_at": far_end},
+                {"manual_resets_grants": slices},
+            ):
+                bad = online.import_browser_snapshot(
+                    app, home, "current",
+                    {**base, "metadata_observed_at_ms": observed + 200, **bad_patch},
+                    self.expected(account))
+                self.assertEqual(bad["status"], "invalid_response")
+            self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity], stored)
+
+            # Unbounded positive grant (ends_at: None) normalizes without ends_at and clears grant_ends_at.
+            unbounded = {
+                **base, "manual_resets_remaining": 2,
+                "manual_resets_valid_until": observed // 1000 + 86400,
+                "manual_resets_grants": [{"resets_left": 2, "ends_at": None}],
+                "metadata_observed_at_ms": observed + 500,
+            }
+            self.assertEqual(online.import_browser_snapshot(app, home, "current", unbounded, self.expected(account))["status"], "updated")
+            latest = json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity]
+            self.assertEqual(latest["manual_resets_grants"], [{"resets_left": 2}])
+            self.assertNotIn("manual_resets_grant_ends_at", latest)
+
+            # Newer observation omitting slices clears previous manual_resets_grants.
+            plain = {
+                **base, "manual_resets_remaining": 1,
+                "manual_resets_valid_until": observed // 1000 + 86400,
+                "metadata_observed_at_ms": observed + 1000,
+            }
+            self.assertEqual(online.import_browser_snapshot(app, home, "current", plain, self.expected(account))["status"], "updated")
+            cleared = json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity]
+            self.assertNotIn("manual_resets_grants", cleared)
+
     def test_browser_usage_only_updates_quota_with_host_observation_time(self):
         with tempfile.TemporaryDirectory() as temp:
             app, home, account = self.fixture(Path(temp))
@@ -688,6 +835,56 @@ class OnlineQuotaTests(unittest.TestCase):
             rejected = online.import_browser_snapshot(app, home, "current", wrong, self.expected(account))
             self.assertEqual(rejected["status"], "account_mismatch")
             self.assertEqual(ledger_path.read_bytes(), before)
+
+    def test_fable_reset_clears_5h_and_lowers_same_7d_window(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, account = self.fixture(Path(temp))
+            now_s = int(time.time())
+            base_ms = (now_s - 20) * 1000
+            reset_7d = now_s + 86400
+            seeded = {
+                "account_uuid": account["accountUuid"],
+                "organization_uuid": account["organizationUuid"],
+                "billing_date_kind": "next_renewal",
+                "billing_date": now_s + 864000,
+                "manual_resets_remaining": 1,
+                "manual_resets_valid_until": now_s + 36000,
+                "metadata_observed_at_ms": base_ms,
+                "usage": {
+                    "five_hour": {"utilization": 66.0, "resets_at": now_s + 7200},
+                    "seven_day": {"utilization": 92.0, "resets_at": reset_7d},
+                },
+            }
+            with patch.object(online.time, "time", return_value=now_s - 20):
+                first = online.import_browser_snapshot(app, home, "current", seeded, self.expected(account))
+            self.assertEqual(first["status"], "updated")
+            ledger_before = json.loads((app / "quota_ledger.json").read_text(encoding="utf-8"))["accounts"]["fixture@example.invalid"]
+            self.assertEqual(ledger_before["quota_5h_used"], 66)
+            self.assertEqual(ledger_before["quota_7d_used"], 92)
+
+            after_reset = {
+                "account_uuid": account["accountUuid"],
+                "organization_uuid": account["organizationUuid"],
+                "billing_date_kind": "next_renewal",
+                "billing_date": now_s + 864000,
+                "manual_resets_remaining": 0,
+                "manual_resets_valid_until": now_s + 36000,
+                "metadata_observed_at_ms": now_s * 1000,
+                "usage": {
+                    "five_hour": {"utilization": 0.0, "resets_at": None},
+                    "seven_day": {"utilization": 83.0, "resets_at": reset_7d},
+                },
+            }
+            second = online.import_browser_snapshot(app, home, "current", after_reset, self.expected(account))
+            self.assertEqual(second["status"], "updated")
+            self.assertEqual(second["updated_windows"], ["5h", "7d"])
+            ledger_after = json.loads((app / "quota_ledger.json").read_text(encoding="utf-8"))["accounts"]["fixture@example.invalid"]
+            self.assertEqual(ledger_after["quota_5h_used"], 0)
+            self.assertEqual(ledger_after["quota_5h_source"], "reset_inferred")
+            self.assertEqual(ledger_after["quota_7d_used"], 83)
+            self.assertEqual(ledger_after["quota_7d_source"], "server_anchor")
+            meta_after = json.loads((app / "identity-vault" / "quota_web_metadata.json").read_text(encoding="utf-8"))["accounts"][self.expected(account)]
+            self.assertEqual(meta_after["manual_resets_remaining"], 0)
 
     def test_cli_user_agent_and_headers_match_official_claude_code_fingerprint(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -811,7 +1008,7 @@ class OnlineQuotaTests(unittest.TestCase):
 
             def fake_post(_token, model, _device_id, _account_uuid, route=None):
                 models_tried.append(model)
-                if model == online.WAKEUP_MODELS[0]:
+                if model in online.WAKEUP_MODELS[:-1]:
                     return 404, b"", {}
                 # Return 200 without ratelimit headers so fallback to GET /api/oauth/usage triggers
                 return 200, b"{}", {}
@@ -825,6 +1022,11 @@ class OnlineQuotaTests(unittest.TestCase):
                 result = online.run_wakeup(app, home, "current", self.expected(account))
 
             self.assertEqual(result["status"], "updated")
+            self.assertEqual(online.DEFAULT_CLI_VERSION, "2.1.322")
+            self.assertEqual(
+                online.WAKEUP_MODELS,
+                ("claude-haiku-5-5", "claude-haiku-4-5-20251001", "claude-sonnet-4-6"),
+            )
             self.assertEqual(models_tried, list(online.WAKEUP_MODELS))
             self.assertEqual(fetch_mock.call_count, 2)
 
@@ -863,6 +1065,332 @@ class OnlineQuotaTests(unittest.TestCase):
             self.assertEqual(result["status"], "network_error")
             self.assertEqual(result["stage"], "messages")
             self.assertEqual(result["wakeup_effect"], "outcome_unknown")
+
+    def test_ultra_null_five_hour_and_plan_tier_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, account = self.fixture(Path(temp))
+            now_s = int(time.time())
+            reset_7d = now_s + 250000
+            ultra_profile = {
+                "account": {"uuid": account["accountUuid"], "email": account["emailAddress"]},
+                "organization": {
+                    "uuid": account["organizationUuid"],
+                    "organization_type": "claude_max",
+                    "plan_display_name": "Ultra",
+                },
+            }
+            ultra_usage = {
+                "five_hour": None,
+                "seven_day": {"utilization": 18.4, "resets_at": reset_7d},
+            }
+            with patch.object(
+                online,
+                "_fetch",
+                side_effect=[
+                    (200, json.dumps(ultra_profile).encode(), {}),
+                    (200, json.dumps(ultra_usage).encode(), {}),
+                ],
+            ):
+                result = online.run(app, home, "current", self.expected(account))
+            self.assertEqual(result["status"], "updated")
+            self.assertEqual(result["updated_windows"], ["7d"])
+            entry = json.loads((app / "quota_ledger.json").read_text(encoding="utf-8"))["accounts"]["fixture@example.invalid"]
+            self.assertIsNone(entry["quota_5h_used"])
+            self.assertEqual(entry["quota_7d_used"], 18)
+            self.assertTrue(entry["quota_no_5h_limit"])
+            self.assertIs(entry["server_anchor"].get("no_five_hour"), True)
+            web_meta = json.loads((app / "identity-vault" / "quota_web_metadata.json").read_text(encoding="utf-8"))["accounts"][self.expected(account)]
+            self.assertEqual(web_meta.get("plan_tier"), "Ultra")
+            self.assertEqual(
+                online.extract_profile_plan_tier({"organization": {"organization_type": "claude_team"}}),
+                "Team",
+            )
+            self.assertEqual(
+                online.extract_profile_plan_tier({"organization": {"organization_type": "claude_enterprise"}}),
+                "Enterprise",
+            )
+
+            # Browser snapshot with five_hour=None and valid seven_day succeeds; both None fails closed.
+            browser_ultra = {
+                "account_uuid": account["accountUuid"],
+                "organization_uuid": account["organizationUuid"],
+                "billing_date_kind": "next_renewal",
+                "billing_date": now_s + 864000,
+                "manual_resets_remaining": None,
+                "manual_resets_valid_until": None,
+                "metadata_observed_at_ms": (now_s + 5) * 1000,
+                "usage": {
+                    "five_hour": None,
+                    "seven_day": {"utilization": 22.0, "resets_at": reset_7d},
+                },
+            }
+            snap_ok = online.import_browser_snapshot(app, home, "current", browser_ultra, self.expected(account))
+            self.assertEqual(snap_ok["status"], "updated")
+            entry_after = json.loads((app / "quota_ledger.json").read_text(encoding="utf-8"))["accounts"]["fixture@example.invalid"]
+            self.assertEqual(entry_after["quota_7d_used"], 22)
+            self.assertTrue(entry_after["quota_no_5h_limit"])
+
+            browser_empty = {
+                **browser_ultra,
+                "usage": {"five_hour": None, "seven_day": None},
+            }
+            snap_bad = online.import_browser_snapshot(app, home, "current", browser_empty, self.expected(account))
+            self.assertEqual(snap_bad["status"], "invalid_response")
+
+    def test_seven_day_manual_reset_card_lowers_stale_anchor_to_zero(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, account = self.fixture(Path(temp))
+            now_s = int(time.time())
+            base_ms = (now_s - 20) * 1000
+            seeded = {
+                "account_uuid": account["accountUuid"],
+                "organization_uuid": account["organizationUuid"],
+                "billing_date_kind": "next_renewal",
+                "billing_date": now_s + 864000,
+                "manual_resets_remaining": 1,
+                "manual_resets_valid_until": now_s + 36000,
+                "metadata_observed_at_ms": base_ms,
+                "usage": {
+                    "five_hour": None,
+                    "seven_day": {"utilization": 99.0, "resets_at": now_s + 172800},
+                },
+            }
+            with patch.object(online.time, "time", return_value=now_s - 20):
+                first = online.import_browser_snapshot(app, home, "current", seeded, self.expected(account))
+            self.assertEqual(first["status"], "updated")
+            before = json.loads((app / "quota_ledger.json").read_text(encoding="utf-8"))["accounts"]["fixture@example.invalid"]
+            self.assertEqual(before["quota_7d_used"], 99)
+
+            reset_7d_snap = {
+                **seeded,
+                "manual_resets_remaining": 0,
+                "metadata_observed_at_ms": now_s * 1000,
+                "usage": {
+                    "five_hour": None,
+                    "seven_day": {"utilization": 0.0, "resets_at": None},
+                },
+            }
+            second = online.import_browser_snapshot(app, home, "current", reset_7d_snap, self.expected(account))
+            self.assertEqual(second["status"], "updated")
+            after = json.loads((app / "quota_ledger.json").read_text(encoding="utf-8"))["accounts"]["fixture@example.invalid"]
+            self.assertEqual(after["quota_7d_used"], 0)
+            self.assertEqual(after["quota_7d_source"], "reset_inferred")
+
+    def test_scoped_weekly_fable_limits_and_7d_oi_headers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, account = self.fixture(Path(temp))
+            now_s = int(time.time())
+            reset_7d = now_s + 400000
+            reset_fable = now_s + 350000
+
+            # 1. Scoped limits[] fallback when top-level seven_day is missing/None + scoped_fable_7d capture
+            scoped_payload = {
+                "five_hour": None,
+                "seven_day": None,
+                "limits": [
+                    {
+                        "kind": "weekly_scoped",
+                        "utilization": 31.0,
+                        "resets_at": reset_7d,
+                        "scope": {"model": {"id": "claude-opus-5-5", "display_name": "Opus 5.5"}},
+                    },
+                    {
+                        "kind": "weekly_scoped",
+                        "utilization": 64.2,
+                        "resets_at": reset_fable,
+                        "scope": {"model": {"id": "claude-fable-5-2", "display_name": "Fable 5.2"}},
+                    },
+                ],
+            }
+            with patch.object(online, "_fetch", side_effect=self.mocked_success(account, scoped_payload)):
+                res = online.run(app, home, "current", self.expected(account))
+            self.assertEqual(res["status"], "updated")
+            entry = json.loads((app / "quota_ledger.json").read_text(encoding="utf-8"))["accounts"]["fixture@example.invalid"]
+            self.assertEqual(entry["quota_7d_used"], 64)
+            self.assertAlmostEqual(entry["quota_7d_fable_used"], 64.2, places=2)
+            self.assertEqual(entry["quota_7d_fable_reset_at"], reset_fable)
+            self.assertEqual(entry["server_anchor"]["scoped_fable_7d"]["resetsAt"], reset_fable)
+
+            # 2. /v1/messages 7d_oi headers populate scoped_fable_7d and fall back seven_day when 7d is absent
+            anchor, updated = online.parse_ratelimit_headers(
+                {
+                    "anthropic-ratelimit-unified-5h-utilization": "0.12",
+                    "anthropic-ratelimit-unified-5h-reset": str(now_s + 18000),
+                    "anthropic-ratelimit-unified-7d_oi-utilization": "0.475",
+                    "anthropic-ratelimit-unified-7d_oi-reset": str(reset_fable + 60),
+                },
+                account["accountUuid"],
+                (now_s + 10) * 1000,
+            )
+            self.assertEqual(updated, ["5h", "7d"])
+            self.assertAlmostEqual(anchor["utilization"]["seven_day"]["utilization"], 47.5, places=2)
+            self.assertAlmostEqual(anchor["scoped_fable_7d"]["pct"], 47.5, places=2)
+            self.assertEqual(anchor["scoped_fable_7d"]["resetsAt"], reset_fable + 60)
+
+    def test_saved_wakeup_isolates_device_id_and_downgrade_clears_stale_ultra_plan_tier(self):
+        import hashlib
+        cj_sample = {"userID": "d" * 64}
+        fp = "e" * 64
+        aid = "f" * 32
+        self.assertEqual(online._device_id(cj_sample, fp, "current"), "d" * 64)
+        self.assertEqual(
+            online._device_id(cj_sample, fp, aid),
+            hashlib.sha256(f"claude-local-wakeup-dev:v1:{aid}:{fp}".encode("utf-8")).hexdigest(),
+        )
+
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, account = self.fixture(Path(temp))
+            now_s = int(time.time())
+            expected = self.expected(account)
+            # 1. Initial Ultra profile + usage stamps Ultra and no_five_hour
+            ultra_profile = {
+                "account": {"uuid": account["accountUuid"], "email": account["emailAddress"]},
+                "organization": {"uuid": account["organizationUuid"], "plan_display_name": "Ultra"},
+            }
+            ultra_usage = {"five_hour": None, "seven_day": {"utilization": 15.0, "resets_at": now_s + 300000}}
+            with patch.object(online, "_fetch", side_effect=[
+                (200, json.dumps(ultra_profile).encode(), {}),
+                (200, json.dumps(ultra_usage).encode(), {}),
+            ]):
+                self.assertEqual(online.run(app, home, "current", expected)["status"], "updated")
+            meta_path = app / "identity-vault" / "quota_web_metadata.json"
+            self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][expected].get("plan_tier"), "Ultra")
+
+            # Expire online cooldown so we can probe after downgrade to Pro
+            state_path = online._state_path(app)
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            st["accounts"][expected]["retry_at_ms"] = 0
+            state_path.write_text(json.dumps(st), encoding="utf-8")
+
+            # 2. Downgrade to Pro: profile returns HTTP 200 without Ultra, usage has numeric five_hour
+            pro_profile = self.profile(account)
+            pro_usage = {
+                "five_hour": {"utilization": 12.0, "resets_at": now_s + 14000},
+                "seven_day": {"utilization": 20.0, "resets_at": now_s + 300000},
+            }
+            with patch.object(online, "_fetch", side_effect=[
+                (200, json.dumps(pro_profile).encode(), {}),
+                (200, json.dumps(pro_usage).encode(), {}),
+            ]):
+                self.assertEqual(online.run(app, home, "current", expected)["status"], "updated")
+            meta_after = json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][expected]
+            self.assertNotIn("plan_tier", meta_after)
+            ledger_after = json.loads((app / "quota_ledger.json").read_text(encoding="utf-8"))["accounts"]["fixture@example.invalid"]
+            self.assertEqual(ledger_after["plan"], "Pro")
+            self.assertFalse(ledger_after["quota_no_5h_limit"])
+            self.assertNotIn("no_five_hour", ledger_after["server_anchor"])
+
+            # 3. Browser snapshot optional plan_tier/plan extraction and validation
+            snap_team = {
+                "account_uuid": account["accountUuid"],
+                "organization_uuid": account["organizationUuid"],
+                "billing_date_kind": "next_renewal",
+                "billing_date": now_s + 864000,
+                "manual_resets_remaining": None,
+                "manual_resets_valid_until": None,
+                "metadata_observed_at_ms": (now_s + 10) * 1000,
+                "plan_tier": "Team",
+                "usage": {"five_hour": {"utilization": 14.0, "resets_at": now_s + 14000}},
+            }
+            self.assertEqual(online.import_browser_snapshot(app, home, "current", snap_team, expected)["status"], "updated")
+            self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][expected].get("plan_tier"), "Team")
+            self.assertEqual(
+                online.import_browser_snapshot(app, home, "current", {**snap_team, "plan": "InvalidPlan"}, expected)["status"],
+                "invalid_response",
+            )
+
+    def test_kyc_status_persistence_monotonicity_and_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app, home, account = self.fixture(Path(temp))
+            identity = self.expected(account)
+            meta_path = app / "identity-vault" / "quota_web_metadata.json"
+            t0 = int(time.time() * 1000)
+            base = {
+                "account_uuid": account["accountUuid"],
+                "organization_uuid": account["organizationUuid"],
+                "billing_date_kind": "unknown",
+                "billing_date": None,
+                "manual_resets_remaining": None,
+                "manual_resets_valid_until": None,
+                "metadata_observed_at_ms": t0,
+            }
+
+            # 1. Valid kyc_status + kyc_check_kind (trimmed + lowercased) persists and updates aggregate clock
+            first = online.import_browser_snapshot(
+                app,
+                home,
+                "current",
+                {**base, "kyc_status": "  PENDING ", "kyc_check_kind": " Identity_V1 "},
+                identity,
+            )
+            self.assertEqual(first["status"], "updated")
+            self.assertTrue(first["metadata_updated"])
+            self.assertEqual(first["observed_at_ms"], t0)
+            stored = json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity]
+            self.assertEqual(stored["kyc_status"], "pending")
+            self.assertEqual(stored["kyc_check_kind"], "identity_v1")
+            self.assertEqual(stored["kyc_observed_at_ms"], t0)
+            self.assertEqual(stored["metadata_observed_at_ms"], t0)
+
+            # 2. Equal or older kyc_observed_at_ms never overwrites newer kyc_status
+            for stale_ms in (t0, t0 - 500):
+                stale = online.import_browser_snapshot(
+                    app,
+                    home,
+                    "current",
+                    {**base, "metadata_observed_at_ms": stale_ms, "kyc_status": "verified", "kyc_check_kind": "other"},
+                    identity,
+                )
+                self.assertEqual(stale["status"], "cached")
+                self.assertFalse(stale["metadata_updated"])
+            self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity], stored)
+
+            # 3. Invalid kyc_status, invalid kyc_check_kind, or vendor inquiry fields fail closed without writing
+            bad_patches = [
+                {"kyc_status": "unknown_status"},
+                {"kyc_status": ""},
+                {"kyc_status": 123},
+                {"kyc_status": True},
+                {"kyc_check_kind": "identity"},
+                {"kyc_status": None, "kyc_check_kind": "identity"},
+                {"kyc_status": "pending", "kyc_check_kind": ""},
+                {"kyc_status": "pending", "kyc_check_kind": "a" * 33},
+                {"kyc_status": "pending", "kyc_check_kind": "bad kind!"},
+                {"kyc_status": "pending", "kyc_check_kind": 123},
+                {"kyc_status": "pending", "vendor_inquiry_id": "inq_secret_1"},
+                {"kyc_status": "pending", "vendor_inquiry_url": "https://secret.invalid/v"},
+            ]
+            for idx, patch_fields in enumerate(bad_patches):
+                with self.subTest(bad_idx=idx, patch=patch_fields):
+                    bad_res = online.import_browser_snapshot(
+                        app,
+                        home,
+                        "current",
+                        {**base, "metadata_observed_at_ms": t0 + 100 + idx, **patch_fields},
+                        identity,
+                    )
+                    self.assertEqual(bad_res["status"], "invalid_response")
+                    self.assertFalse(bad_res["metadata_updated"])
+            self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity], stored)
+
+            # 4. Newer valid observation without kyc_check_kind clears prior kyc_check_kind and keeps all valid statuses accepted
+            t1 = t0 + 1000
+            for offset, valid_status in enumerate(sorted(online.VALID_KYC_STATUSES)):
+                obs_ms = t1 + offset * 10
+                res = online.import_browser_snapshot(
+                    app,
+                    home,
+                    "current",
+                    {**base, "metadata_observed_at_ms": obs_ms, "kyc_status": valid_status},
+                    identity,
+                )
+                self.assertEqual(res["status"], "updated")
+                self.assertTrue(res["metadata_updated"])
+                entry = json.loads(meta_path.read_text(encoding="utf-8"))["accounts"][identity]
+                self.assertEqual(entry["kyc_status"], valid_status)
+                self.assertNotIn("kyc_check_kind", entry)
+                self.assertEqual(entry["kyc_observed_at_ms"], obs_ms)
+                self.assertEqual(entry["metadata_observed_at_ms"], obs_ms)
 
 
 if __name__ == "__main__":
